@@ -1,0 +1,27 @@
+{
+  "state.live": "LIVE",
+  "state.muted": "MUTED",
+  "state.off": "PTT OFF",
+  "state.notRunning": "NOT RUNNING",
+  "tooltip.notRunning": "HoldMic is not running",
+  "tooltip.live": "HoldMic live",
+  "tooltip.muted": "HoldMic muted",
+  "tooltip.off": "HoldMic push-to-talk off",
+  "popup.title": "HoldMic",
+  "popup.shortcut": "Shortcut",
+  "popup.shortcutIndexed": "Shortcut %1",
+  "popup.microphones": "Microphones",
+  "popup.releaseDelay": "Release delay",
+  "popup.releaseDelayValue": "%1 ms",
+  "popup.soundCues": "Sound cues",
+  "popup.open": "Open HoldMic",
+  "popup.quit": "Quit",
+  "common.on": "On",
+  "common.off": "Off",
+  "mics.all": "All microphones",
+  "mics.none": "None",
+  "mics.count": {
+    "one": "%1 microphone",
+    "other": "%1 microphones"
+  }
+}
