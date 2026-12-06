@@ -24,6 +24,12 @@ Item {
   property int releaseDelay: 150
   property bool soundCues: true
   property bool connected: false
+  // False once the holdmic binary cannot be started at all, as opposed to
+  // being installed but with the app not running.
+  property bool installed: true
+  // Whether the current attempt reached the running state. A process that
+  // fails to start never sets it, which is how a missing binary is told apart.
+  property bool attemptStarted: false
   // Meter frame from the app: 0..1 across -54..-6 dBFS.
   property real level: 0
   // Another bar instance took over the watch; stay quiet until the shell
@@ -64,6 +70,19 @@ Item {
     soundCues = next.sound_cues !== false
   }
 
+  // Gentle retry so the widget picks the app up after it is installed or
+  // restarted, without a shell restart. A process that never started counts
+  // as a quick exit and grows the interval.
+  function scheduleRestart(ran) {
+    if (superseded || restartTimer.running) return
+    quickExits = (!ran || Date.now() - startedAt < 1000) ? quickExits + 1 : 0
+    restartTimer.interval = Math.min(
+      15000,
+      1000 * Math.pow(2, Math.max(0, quickExits - 1))
+    )
+    restartTimer.start()
+  }
+
   function call(args) {
     Quickshell.execDetached(["holdmic", "ctl"].concat(args))
   }
@@ -85,26 +104,27 @@ Item {
     }
 
     onRunningChanged: {
-      if (running) service.startedAt = Date.now()
-      else service.connected = false
-    }
-
-    // HoldMic restarting closes the socket, which ends the watcher. Back off
-    // while it stays down, so a missing app is retried gently. Exit code 3
-    // means another watcher took over: stay stopped.
-    onExited: function(exitCode) {
-      if (exitCode === 3) service.superseded = true
-      if (service.superseded) {
-        service.connected = false
+      if (watcher.running) {
+        service.attemptStarted = true
+        service.installed = true
+        service.startedAt = Date.now()
         return
       }
-      service.quickExits = (Date.now() - service.startedAt < 1000)
-        ? service.quickExits + 1 : 0
-      restartTimer.interval = Math.min(
-        15000,
-        1000 * Math.pow(2, Math.max(0, service.quickExits - 1))
-      )
-      restartTimer.start()
+      service.connected = false
+      const ran = service.attemptStarted
+      if (!ran) service.installed = false
+      service.attemptStarted = false
+      service.scheduleRestart(ran)
+    }
+
+    // HoldMic restarting closes the socket, which ends the watcher. A normal
+    // exit means the binary ran, so it is installed even if the app is down.
+    // Exit code 3 means another watcher took over: stay stopped.
+    onExited: function(exitCode) {
+      if (exitCode === 127) service.installed = false
+      else if (service.attemptStarted) service.installed = true
+      if (exitCode === 3) service.superseded = true
+      if (service.superseded) service.connected = false
     }
   }
 

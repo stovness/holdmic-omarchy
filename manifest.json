@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "uk.stov.holdmic",
   "name": "HoldMic",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "HoldMic",
   "description": "Push-to-talk microphone state and controls in the Omarchy bar",
   "license": "MIT",

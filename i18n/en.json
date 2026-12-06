@@ -23,5 +23,9 @@
   "mics.count": {
     "one": "%1 microphone",
     "other": "%1 microphones"
-  }
+  },
+  "state.notInstalled": "NOT INSTALLED",
+  "tooltip.notInstalled": "HoldMic is not installed",
+  "popup.needsApp": "The widget needs the HoldMic app.",
+  "popup.get": "Get HoldMic"
 }

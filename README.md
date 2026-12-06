@@ -1,21 +1,16 @@
 # HoldMic for Omarchy
 
-A bar widget for [HoldMic](https://github.com/stovness/holdmic): the pixel microphone mark with a popup for the live state, shortcuts and quick controls.
-
-Left click opens the popup. Middle click toggles push-to-talk. The mark is red while muted, accent while the key is held, and the bar foreground while push-to-talk is off.
-
-## Requirements
-
-- Omarchy 4.x with the Quickshell shell.
-- [HoldMic](https://github.com/stovness/holdmic) 0.1 or newer running with `holdmic` on your PATH.
-
-## Install
+Install:
 
 ```sh
 omarchy plugin add https://github.com/stovness/holdmic-omarchy --enable
 ```
 
 It asks where on the bar to put the widget. The default is the right section.
+
+The widget controls the [HoldMic](https://github.com/stovness/holdmic) app. If it is not installed the widget shows a Get HoldMic link.
+
+Left click opens the popup. Middle click toggles push-to-talk.
 
 ## Move it
 

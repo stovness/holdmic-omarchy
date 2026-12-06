@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -25,6 +26,8 @@ BarWidget {
   readonly property var service: bar && bar.shell
     ? bar.shell.serviceFor(root.moduleName) : null
   readonly property bool connected: service ? service.connected === true : false
+  readonly property bool installed: service ? service.installed !== false : true
+  readonly property bool notInstalled: !root.installed
   readonly property string micState: service ? service.micState : "muted"
   readonly property bool pttOn: service ? service.pttOn : true
   readonly property var binds: service ? service.binds : []
@@ -43,7 +46,7 @@ BarWidget {
   readonly property string stateWord: root.micState === "live"
     ? strings.t("state.live")
     : root.micState === "off" ? strings.t("state.off") : strings.t("state.muted")
-  readonly property color stateColor: !root.connected
+  readonly property color stateColor: !root.connected || !root.installed
     ? root.popupDim
     : root.micState === "live" ? root.accent
     : root.micState === "off" ? root.popupText : root.urgent
@@ -72,7 +75,16 @@ BarWidget {
     close()
   }
 
+  // Installed but down: start the app. Already running: bring up the window.
+  function openHoldMic() {
+    if (!root.service) return
+    if (root.connected) root.service.show()
+    else Quickshell.execDetached(["holdmic"])
+    close()
+  }
+
   function tooltipText() {
+    if (!root.installed) return strings.t("tooltip.notInstalled")
     if (!root.connected) return strings.t("tooltip.notRunning")
     if (root.micState === "live") return strings.t("tooltip.live")
     if (root.micState === "off") return strings.t("tooltip.off")
@@ -207,7 +219,7 @@ BarWidget {
         y: row * mark.cell
         width: mark.cell
         height: mark.cell
-        color: !root.connected
+        color: !root.connected || !root.installed
           ? root.popupDim
           : root.micState === "live" ? root.accent
           : root.micState === "muted" ? root.urgent : root.popupText
@@ -275,7 +287,9 @@ BarWidget {
           }
 
           Text {
-            text: root.connected ? root.stateWord : strings.t("state.notRunning")
+            text: !root.installed
+              ? strings.t("state.notInstalled")
+              : root.connected ? root.stateWord : strings.t("state.notRunning")
             textFormat: Text.PlainText
             color: root.stateColor
             font.family: root.family
@@ -287,6 +301,7 @@ BarWidget {
 
         ToggleSwitch {
           id: toggle
+          visible: root.installed
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           checked: root.pttOn
@@ -295,77 +310,106 @@ BarWidget {
         }
       }
 
-      // ---- Level meter: 16 segments, green -> yellow -> red ----
-      Row {
+      // ---- Not installed: point at the app, nothing else ----
+      Column {
+        visible: root.notInstalled
         width: parent.width
-        spacing: 2
+        spacing: Style.space(8)
 
-        Repeater {
-          model: 16
+        Text {
+          width: parent.width
+          text: strings.t("popup.needsApp")
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.popupDim
+          font.family: root.family
+          font.pixelSize: Style.font.body
+        }
 
-          Rectangle {
-            required property int index
-            readonly property bool lit: root.connected && root.micState !== "muted"
-              && index < Math.round(root.level * 16)
-            width: Math.max(2, Math.floor((contentColumn.width - 15 * 2) / 16))
-            height: Style.space(4)
-            color: lit
-              ? root.meterColour(index / 15)
-              : Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
+        PopupRow {
+          label: strings.t("popup.get")
+          onActivated: {
+            Qt.openUrlExternally("https://github.com/stovness/holdmic")
+            root.close()
           }
         }
       }
 
-      PanelSeparator { foreground: root.popupText }
+      // ---- Installed: meter, shortcuts and actions ----
+      Column {
+        visible: root.installed
+        width: parent.width
+        spacing: Style.space(8)
 
-      // ---- Shortcuts: one row per bind ----
-      Repeater {
-        model: root.binds
+        // ---- Level meter: 16 segments, green -> yellow -> red ----
+        Row {
+          width: parent.width
+          spacing: 2
+
+          Repeater {
+            model: 16
+
+            Rectangle {
+              required property int index
+              readonly property bool lit: root.connected && root.micState !== "muted"
+                && index < Math.round(root.level * 16)
+              width: Math.max(2, Math.floor((contentColumn.width - 15 * 2) / 16))
+              height: Style.space(4)
+              color: lit
+                ? root.meterColour(index / 15)
+                : Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
+            }
+          }
+        }
+
+        PanelSeparator { foreground: root.popupText }
+
+        // ---- Shortcuts: one row per bind ----
+        Repeater {
+          model: root.binds
+
+          PopupRow {
+            required property var modelData
+            required property int index
+            label: index === 0
+              ? strings.t("popup.shortcut")
+              : strings.t("popup.shortcutIndexed").arg(index + 1)
+            value: modelData && modelData.shortcut ? String(modelData.shortcut) : ""
+            onActivated: root.openSection("shortcuts")
+          }
+        }
 
         PopupRow {
-          required property var modelData
-          required property int index
-          label: index === 0
-            ? strings.t("popup.shortcut")
-            : strings.t("popup.shortcutIndexed").arg(index + 1)
-          value: modelData && modelData.shortcut ? String(modelData.shortcut) : ""
-          onActivated: root.openSection("shortcuts")
+          label: strings.t("popup.microphones")
+          value: root.micsText(root.firstMics)
+          onActivated: root.openSection("microphones")
         }
-      }
 
-      PopupRow {
-        label: strings.t("popup.microphones")
-        value: root.micsText(root.firstMics)
-        onActivated: root.openSection("microphones")
-      }
-
-      PopupRow {
-        label: strings.t("popup.releaseDelay")
-        value: strings.t("popup.releaseDelayValue").arg(Commons.I18n.formatNumber(root.releaseDelay))
-        onActivated: root.openSection("release-delay")
-      }
-
-      PopupRow {
-        label: strings.t("popup.soundCues")
-        value: strings.t(root.soundCues ? "common.on" : "common.off")
-        onActivated: root.openSection("sound-cues")
-      }
-
-      PanelSeparator { foreground: root.popupText }
-
-      PopupRow {
-        label: strings.t("popup.open")
-        onActivated: {
-          if (root.service) root.service.show()
-          root.close()
+        PopupRow {
+          label: strings.t("popup.releaseDelay")
+          value: strings.t("popup.releaseDelayValue").arg(Commons.I18n.formatNumber(root.releaseDelay))
+          onActivated: root.openSection("release-delay")
         }
-      }
 
-      PopupRow {
-        label: strings.t("popup.quit")
-        onActivated: {
-          if (root.service) root.service.quit()
-          root.close()
+        PopupRow {
+          label: strings.t("popup.soundCues")
+          value: strings.t(root.soundCues ? "common.on" : "common.off")
+          onActivated: root.openSection("sound-cues")
+        }
+
+        PanelSeparator { foreground: root.popupText }
+
+        PopupRow {
+          label: strings.t("popup.open")
+          onActivated: root.openHoldMic()
+        }
+
+        PopupRow {
+          label: strings.t("popup.quit")
+          onActivated: {
+            if (root.service) root.service.quit()
+            root.close()
+          }
         }
       }
     }
