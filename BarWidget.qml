@@ -37,10 +37,17 @@ BarWidget {
   readonly property real level: service ? service.level : 0
 
   // ---- Install ----
-  // The one command the popup shows, copies and runs. It is kept as a single
-  // string so the text on screen and the text in the terminal are the same.
+  // This plugin's own installer. Qt.resolvedUrl resolves against this file,
+  // the way the other Omarchy plugins find their own scripts; the file URL is
+  // decoded and stripped down to a plain path the terminal can run.
+  readonly property string installerPath: decodeURIComponent(
+    String(Qt.resolvedUrl("bin/install")).replace(/^file:\/\//, ""))
+
+  // The one command the popup shows and copies. It is the installer above run
+  // with bash, so the text on screen and the text in the terminal are the
+  // same.
   // BEGIN install-command
-  readonly property string installCommand: 'curl -fsSL https://raw.githubusercontent.com/stovness/holdmic/main/install.sh | bash'
+  readonly property string installCommand: 'bash ' + Util.shellQuote(root.installerPath)
   // END install-command
 
   // One installer at a time: a click sets this, the app appearing or ten
@@ -99,9 +106,9 @@ BarWidget {
     close()
   }
 
-  // Install HoldMic in Omarchy's floating terminal. The terminal first prints
-  // the command it is about to run, so what the user read is what runs, then
-  // runs it; the sudo prompt and stdin belong to that terminal.
+  // Install HoldMic in Omarchy's floating terminal, which presents the
+  // command it is about to run. The sudo prompt and stdin belong to that
+  // terminal, and the plugin's own installer does the rest.
   function installInTerminal() {
     if (root.installing) return
     root.installing = true
@@ -110,8 +117,7 @@ BarWidget {
     // BEGIN install-argv
     Util.execArgv([
       "omarchy-launch-floating-terminal-with-presentation",
-      "printf '%s\\n\\n' " + Util.shellQuote("$ " + root.installCommand)
-        + "; " + root.installCommand
+      Util.shellQuote(root.installerPath)
     ])
     // END install-argv
     close()
@@ -356,7 +362,7 @@ BarWidget {
         }
       }
 
-      // ---- Not installed: the command, then the two ways to use it ----
+      // ---- Not installed: install it, or copy the command ----
       Column {
         visible: root.notInstalled
         width: parent.width
@@ -396,7 +402,7 @@ BarWidget {
         }
 
         PopupRow {
-          label: strings.t("popup.installTerminal")
+          label: strings.t("popup.install")
           onActivated: root.installInTerminal()
         }
 

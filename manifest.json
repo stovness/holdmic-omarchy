@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "uk.stov.holdmic",
   "name": "HoldMic",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "author": "HoldMic",
-  "description": "Push-to-talk microphone state and controls in the Omarchy bar",
+  "description": "Push-to-talk microphone state and controls in the Omarchy bar. Installs the HoldMic background app on first use.",
   "license": "MIT",
   "kinds": [
     "service",

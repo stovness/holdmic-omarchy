@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# HoldMic installer for Omarchy: one command, per user, no root files.
+#
+#   omarchy plugin add <repo> --enable, then Install HoldMic in the popup.
+#
+# It downloads the HoldMic app release published on this plugin's GitHub,
+# checks it against the pinned hash below, installs the libraries the app
+# links against, and puts the binary, its desktop entry and its icon in the
+# user's own directories. The plugin's popup runs it in Omarchy's floating
+# terminal, so the sudo prompts belong to that terminal.
+#
+# Options: --uninstall, --purge (with --uninstall).
+set -euo pipefail
+
+HOLDMIC_VERSION="0.1.0"
+HOLDMIC_SHA256="de8fd371c1cf2dc1685f53e97fb67269af9fdb884ca995dceb57b9fc14d9271b"
+HOLDMIC_URL="https://github.com/stovness/holdmic-omarchy/releases/download/holdmic-v${HOLDMIC_VERSION}/holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
+
+APP_ID="uk.stov.HoldMic"
+TARBALL="holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
+
+HOME_DIR="${HOME:?HOME is not set}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
+BIN_DIR="$HOME_DIR/.local/bin"
+DESKTOP_DIR="$HOME_DIR/.local/share/applications"
+ICON_DIR="$HOME_DIR/.local/share/icons/hicolor/scalable/apps"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+say() { printf '%s\n' "$*"; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+UNINSTALL=0
+PURGE=0
+for arg in "$@"; do
+  case "$arg" in
+    --uninstall) UNINSTALL=1 ;;
+    --purge) PURGE=1 ;;
+    --help|-h)
+      say "HoldMic installer."
+      say "  bash bin/install                     install or update"
+      say "  bash bin/install --uninstall         remove HoldMic (keeps the config)"
+      say "  bash bin/install --uninstall --purge remove the config too"
+      exit 0
+      ;;
+    *) die "Unknown option: $arg" ;;
+  esac
+done
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  if [ -x "$BIN_DIR/holdmic" ]; then
+    "$BIN_DIR/holdmic" ctl quit >/dev/null 2>&1 || true
+  fi
+  systemctl --user disable holdmic.service >/dev/null 2>&1 || true
+  rm -f "$CONFIG_HOME/systemd/user/holdmic.service"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  rm -f "$CONFIG_HOME/autostart/$APP_ID.desktop"
+  rm -f "$BIN_DIR/holdmic" "$DESKTOP_DIR/$APP_ID.desktop" "$ICON_DIR/$APP_ID.svg"
+  if [ "$PURGE" -eq 1 ]; then
+    rm -rf "$CONFIG_HOME/holdmic"
+  fi
+  say "HoldMic removed."
+  exit 0
+fi
+
+# ---------------------------------------------------------------- platform
+# Omarchy is Arch. Anything without pacman is a different conversation.
+command -v pacman >/dev/null 2>&1 \
+  || die "This installer is for Omarchy, where pacman is the package manager. On other distributions use the installer from https://github.com/stovness/holdmic"
+
+if [ "$(uname -m)" != "x86_64" ]; then
+  say "HoldMic publishes a prebuilt x86_64 binary only; this machine is $(uname -m)."
+  exit 1
+fi
+
+command -v curl >/dev/null 2>&1 || die "This installer needs curl."
+command -v tar >/dev/null 2>&1 || die "This installer needs tar."
+command -v sha256sum >/dev/null 2>&1 || die "This installer needs sha256sum."
+
+# ---------------------------------------------------------------- payload
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+
+say "Downloading HoldMic $HOLDMIC_VERSION."
+curl -fsSL "$HOLDMIC_URL" -o "$tmp_dir/$TARBALL"
+
+say "Checking the download against the pinned SHA256."
+printf '%s  %s\n' "$HOLDMIC_SHA256" "$TARBALL" > "$tmp_dir/expected.sha256"
+( cd "$tmp_dir" && sha256sum -c expected.sha256 >/dev/null ) \
+  || die "Checksum verification failed: the download is not the HoldMic release. Nothing was installed."
+
+mkdir -p "$tmp_dir/extract"
+tar -xzf "$tmp_dir/$TARBALL" -C "$tmp_dir/extract"
+payload="$tmp_dir/extract"
+
+# ---------------------------------------------------------------- packages
+# Only the libraries the app links against, and only when one is missing.
+# No -Sy: a partial upgrade is worse than a missing package.
+if ! pacman -T gtk4 libadwaita libpulse >/dev/null 2>&1; then
+  say "Installing gtk4, libadwaita and libpulse with sudo pacman."
+  sudo pacman -S --needed gtk4 libadwaita libpulse
+fi
+
+# The binary must run against this machine's libraries.
+if ! "$payload/holdmic" --version >/dev/null 2>&1; then
+  die "HoldMic does not run on this system: it needs GTK 4.12 or newer, libadwaita 1.5 or newer and libpulse."
+fi
+
+# ---------------------------------------------------------------- install
+mkdir -p "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
+install -m 755 "$payload/holdmic" "$BIN_DIR/holdmic"
+sed "s|^Exec=holdmic$|Exec=$BIN_DIR/holdmic|" \
+  "$payload/data/$APP_ID.desktop" > "$DESKTOP_DIR/$APP_ID.desktop"
+install -m 644 "$payload/data/icons/hicolor/scalable/apps/$APP_ID.svg" \
+  "$ICON_DIR/$APP_ID.svg"
+
+# ---------------------------------------------------------------- groups
+# input is what lets HoldMic see the keyboard and mouse. openrazer is only
+# useful when the openrazer driver is installed.
+added_groups=0
+current_groups=$(id -nG "$(id -un)")
+for group in input openrazer; do
+  getent group "$group" >/dev/null 2>&1 || continue
+  case " $current_groups " in
+    *" $group "*) continue ;;
+  esac
+  say "Adding $(id -un) to the $group group with sudo usermod."
+  sudo usermod -aG "$group" "$(id -un)"
+  added_groups=1
+done
+
+# ---------------------------------------------------------------- start
+"$BIN_DIR/holdmic" ctl quit >/dev/null 2>&1 || true
+"$BIN_DIR/holdmic" autostart on >/dev/null
+
+if [ -S "$RUNTIME_DIR/systemd/private" ] && command -v systemctl >/dev/null 2>&1; then
+  if ! systemctl --user restart holdmic.service >/dev/null 2>&1; then
+    nohup "$BIN_DIR/holdmic" --background >/dev/null 2>&1 &
+  fi
+else
+  nohup "$BIN_DIR/holdmic" --background >/dev/null 2>&1 &
+fi
+
+say "HoldMic installed. Hold your shortcut to talk."
+if [ "$added_groups" -eq 1 ]; then
+  say "Log out and back in so HoldMic can see your keyboard and mouse."
+fi
