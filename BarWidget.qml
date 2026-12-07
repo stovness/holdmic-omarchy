@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -38,19 +37,17 @@ BarWidget {
   readonly property real level: service ? service.level : 0
 
   // ---- Install ----
-  // One bash string, run in Omarchy's floating terminal. It downloads the
-  // installer to a file and runs that file, never curl | bash, so the sudo
-  // prompt and the installer's stdin belong to the terminal the user sees.
+  // The one command the popup shows, copies and runs. It is kept as a single
+  // string so the text on screen and the text in the terminal are the same.
   // BEGIN install-command
-  readonly property string installCommand: 'f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/stovness/holdmic/main/install.sh -o "$f" && bash "$f"; rc=$?; rm -f "$f"; exit $rc'
+  readonly property string installCommand: 'curl -fsSL https://raw.githubusercontent.com/stovness/holdmic/main/install.sh | bash'
   // END install-command
 
   // One installer at a time: a click sets this, the app appearing or ten
   // minutes clears it again.
   property bool installing: false
-  // The Omarchy launcher is probed once at startup. Without it the row falls
-  // back to opening the download page.
-  property bool launcherAvailable: false
+  // "Copy command" answers with "Copied" for two seconds.
+  property bool copied: false
 
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
@@ -102,25 +99,34 @@ BarWidget {
     close()
   }
 
-  // Install HoldMic: the launcher opens a floating terminal with the Omarchy
-  // presentation frame, so its Done/Failed screen is the only output needed.
-  function installHoldMic() {
+  // Install HoldMic in Omarchy's floating terminal. The terminal first prints
+  // the command it is about to run, so what the user read is what runs, then
+  // runs it; the sudo prompt and stdin belong to that terminal.
+  function installInTerminal() {
     if (root.installing) return
-    if (!root.launcherAvailable) {
-      Qt.openUrlExternally("https://github.com/stovness/holdmic")
-      root.close()
-      return
-    }
     root.installing = true
     installGuard.restart()
     if (root.service && root.service.requestInstall) root.service.requestInstall()
     // BEGIN install-argv
-    Quickshell.execDetached([
+    Util.execArgv([
       "omarchy-launch-floating-terminal-with-presentation",
-      root.installCommand
+      "printf '%s\\n\\n' " + Util.shellQuote("$ " + root.installCommand)
+        + "; " + root.installCommand
     ])
     // END install-argv
     close()
+  }
+
+  // Copy command: same pattern as the shell's own panels, then answer on the
+  // row itself so the popup stays open.
+  function copyCommand() {
+    Quickshell.execDetached([
+      "bash",
+      "-c",
+      "printf %s " + Util.shellQuote(root.installCommand) + " | wl-copy"
+    ])
+    root.copied = true
+    copiedTimer.restart()
   }
 
   function tooltipText() {
@@ -350,7 +356,7 @@ BarWidget {
         }
       }
 
-      // ---- Not installed: point at the app, nothing else ----
+      // ---- Not installed: the command, then the two ways to use it ----
       Column {
         visible: root.notInstalled
         width: parent.width
@@ -366,9 +372,37 @@ BarWidget {
           font.pixelSize: Style.font.body
         }
 
+        // The command itself, selectable, on a subtle card.
+        Rectangle {
+          width: parent.width
+          height: commandText.contentHeight + Style.space(16)
+          color: Qt.rgba(root.popupText.r, root.popupText.g, root.popupText.b, 0.06)
+
+          TextEdit {
+            id: commandText
+            anchors.fill: parent
+            anchors.margins: Style.space(8)
+            text: root.installCommand
+            textFormat: TextEdit.PlainText
+            readOnly: true
+            selectByMouse: true
+            wrapMode: TextEdit.WrapAnywhere
+            color: root.popupText
+            selectionColor: root.accent
+            selectedTextColor: root.popupText
+            font.family: "monospace"
+            font.pixelSize: Style.font.caption
+          }
+        }
+
         PopupRow {
-          label: strings.t("popup.get")
-          onActivated: root.installHoldMic()
+          label: strings.t("popup.installTerminal")
+          onActivated: root.installInTerminal()
+        }
+
+        PopupRow {
+          label: root.copied ? strings.t("popup.copied") : strings.t("popup.copyCommand")
+          onActivated: root.copyCommand()
         }
       }
 
@@ -460,13 +494,12 @@ BarWidget {
     onTriggered: root.installing = false
   }
 
-  // Is Omarchy's presentation launcher on PATH? Probed once; the answer only
-  // picks between the terminal and the browser fallback.
-  Process {
-    id: launcherProbe
-    command: ["sh", "-c", "command -v omarchy-launch-floating-terminal-with-presentation"]
-    running: true
-    onExited: function(exitCode) { root.launcherAvailable = exitCode === 0 }
+  // How long "Copied" stays on the row.
+  Timer {
+    id: copiedTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.copied = false
   }
 
   // One label/value row. `value` empty means a plain action row.

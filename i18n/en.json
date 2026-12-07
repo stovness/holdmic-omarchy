@@ -26,6 +26,8 @@
   },
   "state.notInstalled": "NOT INSTALLED",
   "tooltip.notInstalled": "HoldMic is not installed",
-  "popup.needsApp": "The widget needs the HoldMic app. Install opens a terminal and may ask for your password.",
-  "popup.get": "Install HoldMic"
+  "popup.needsApp": "The widget needs the HoldMic app. Install it in a terminal, or copy the command.",
+  "popup.installTerminal": "Install in terminal",
+  "popup.copyCommand": "Copy command",
+  "popup.copied": "Copied"
 }
