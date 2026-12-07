@@ -8,7 +8,7 @@ omarchy plugin add https://github.com/stovness/holdmic-omarchy --enable
 
 It asks where on the bar to put the widget. The default is the right section.
 
-The widget controls the [HoldMic](https://github.com/stovness/holdmic) app. If it is not installed the widget shows a Get HoldMic link.
+The widget controls the [HoldMic](https://github.com/stovness/holdmic) app. If the app is missing the widget offers to install it.
 
 Left click opens the popup. Middle click toggles push-to-talk.
 

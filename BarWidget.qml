@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -36,6 +37,21 @@ BarWidget {
   readonly property bool soundCues: service ? service.soundCues : true
   readonly property real level: service ? service.level : 0
 
+  // ---- Install ----
+  // One bash string, run in Omarchy's floating terminal. It downloads the
+  // installer to a file and runs that file, never curl | bash, so the sudo
+  // prompt and the installer's stdin belong to the terminal the user sees.
+  // BEGIN install-command
+  readonly property string installCommand: 'f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/stovness/holdmic/main/install.sh -o "$f" && bash "$f"; rc=$?; rm -f "$f"; exit $rc'
+  // END install-command
+
+  // One installer at a time: a click sets this, the app appearing or ten
+  // minutes clears it again.
+  property bool installing: false
+  // The Omarchy launcher is probed once at startup. Without it the row falls
+  // back to opening the download page.
+  property bool launcherAvailable: false
+
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: Commons.Color.urgent
@@ -66,6 +82,9 @@ BarWidget {
 
   onUnderFullscreenChanged: if (underFullscreen) close()
 
+  // The app appearing ends the install guard early.
+  onInstalledChanged: if (root.installed) root.installing = false
+
   function togglePtt() {
     if (service) service.toggle()
   }
@@ -80,6 +99,27 @@ BarWidget {
     if (!root.service) return
     if (root.connected) root.service.show()
     else Quickshell.execDetached(["holdmic"])
+    close()
+  }
+
+  // Install HoldMic: the launcher opens a floating terminal with the Omarchy
+  // presentation frame, so its Done/Failed screen is the only output needed.
+  function installHoldMic() {
+    if (root.installing) return
+    if (!root.launcherAvailable) {
+      Qt.openUrlExternally("https://github.com/stovness/holdmic")
+      root.close()
+      return
+    }
+    root.installing = true
+    installGuard.restart()
+    if (root.service && root.service.requestInstall) root.service.requestInstall()
+    // BEGIN install-argv
+    Quickshell.execDetached([
+      "omarchy-launch-floating-terminal-with-presentation",
+      root.installCommand
+    ])
+    // END install-argv
     close()
   }
 
@@ -328,10 +368,7 @@ BarWidget {
 
         PopupRow {
           label: strings.t("popup.get")
-          onActivated: {
-            Qt.openUrlExternally("https://github.com/stovness/holdmic")
-            root.close()
-          }
+          onActivated: root.installHoldMic()
         }
       }
 
@@ -413,6 +450,23 @@ BarWidget {
         }
       }
     }
+  }
+
+  // Guards a repeat click while the install terminal is open.
+  Timer {
+    id: installGuard
+    interval: 600000
+    repeat: false
+    onTriggered: root.installing = false
+  }
+
+  // Is Omarchy's presentation launcher on PATH? Probed once; the answer only
+  // picks between the terminal and the browser fallback.
+  Process {
+    id: launcherProbe
+    command: ["sh", "-c", "command -v omarchy-launch-floating-terminal-with-presentation"]
+    running: true
+    onExited: function(exitCode) { root.launcherAvailable = exitCode === 0 }
   }
 
   // One label/value row. `value` empty means a plain action row.

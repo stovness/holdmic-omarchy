@@ -38,6 +38,26 @@ Item {
   // Restart backoff for the watcher.
   property real startedAt: 0
   property int quickExits: 0
+  // Set when the user asked the widget to install the app: retry every few
+  // seconds for ten minutes so the widget goes live on its own once the
+  // installer has started the systemd user unit, then fall back to the backoff.
+  property bool installing: false
+  property real installRequestedAt: 0
+  readonly property int installFastInterval: 3000
+  readonly property int installWindow: 600000
+
+  function requestInstall() {
+    installing = true
+    installRequestedAt = Date.now()
+    quickExits = 0
+    if (superseded || watcher.running) return
+    restartTimer.stop()
+    watcher.running = true
+  }
+
+  function installingFast() {
+    return installing && Date.now() - installRequestedAt < installWindow
+  }
 
   function ingest(line) {
     const text = String(line || "").trim()
@@ -62,6 +82,7 @@ Item {
 
     connected = true
     quickExits = 0
+    installing = false
     pttOn = next.enabled !== false
     live = next.live === true
     micState = !pttOn ? "off" : live ? "live" : "muted"
@@ -76,10 +97,14 @@ Item {
   function scheduleRestart(ran) {
     if (superseded || restartTimer.running) return
     quickExits = (!ran || Date.now() - startedAt < 1000) ? quickExits + 1 : 0
-    restartTimer.interval = Math.min(
-      15000,
-      1000 * Math.pow(2, Math.max(0, quickExits - 1))
-    )
+    if (installingFast()) {
+      restartTimer.interval = installFastInterval
+    } else {
+      restartTimer.interval = Math.min(
+        15000,
+        1000 * Math.pow(2, Math.max(0, quickExits - 1))
+      )
+    }
     restartTimer.start()
   }
 
