@@ -9,7 +9,11 @@
 # user's own directories. The plugin's popup runs it in Omarchy's floating
 # terminal, so the sudo prompts belong to that terminal.
 #
-# Options: --uninstall, --purge (with --uninstall).
+# HoldMic reads the keyboard and mouse through the input group. That is
+# permanent access to input devices, so the installer asks before adding it.
+# The openrazer group is only offered with --openrazer.
+#
+# Options: --uninstall, --purge (with --uninstall), --openrazer.
 set -euo pipefail
 
 HOLDMIC_VERSION="0.1.0"
@@ -18,6 +22,8 @@ HOLDMIC_URL="https://github.com/stovness/holdmic-omarchy/releases/download/holdm
 
 APP_ID="uk.stov.HoldMic"
 TARBALL="holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
+# The release archive is about 2.1 MB. This is a hard ceiling, not a target.
+MAX_DOWNLOAD_BYTES=20971520
 
 HOME_DIR="${HOME:?HOME is not set}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
@@ -29,15 +35,58 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 say() { printf '%s\n' "$*"; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
+# Staging files that must not be left behind if anything below fails.
+STAGE_FILES=()
+tmp_dir=""
+cleanup() {
+  local file
+  for file in "${STAGE_FILES[@]}"; do
+    if [ -n "$file" ]; then rm -f -- "$file"; fi
+  done
+  if [ -n "$tmp_dir" ]; then rm -rf -- "$tmp_dir"; fi
+}
+trap cleanup EXIT
+
+# A temporary file inside the destination directory. The caller writes it,
+# chmods it and renames it over the target: rename() replaces a symlink at the
+# target instead of following it, and the final path never holds a partial
+# file.
+stage_file() {
+  local stage
+  stage=$(mktemp "$1/.holdmic.XXXXXX") || die "Cannot write a temporary file in $1"
+  STAGE_FILES+=("$stage")
+  printf '%s\n' "$stage"
+}
+
+# A yes or no answer from the person at the keyboard. No controlling terminal,
+# or anything other than an explicit yes, means no.
+ask_yes_no() {
+  local prompt="$1" answer=""
+  if ! exec 9<>/dev/tty 2>/dev/null; then
+    return 1
+  fi
+  printf '%s ' "$prompt" >&9 || true
+  IFS= read -r answer <&9 || true
+  exec 9<&-
+  case "$answer" in
+    [yY]|[yY][eE][sS]) return 0 ;;
+  esac
+  return 1
+}
+
 UNINSTALL=0
 PURGE=0
+OPENRAZER=0
 for arg in "$@"; do
   case "$arg" in
     --uninstall) UNINSTALL=1 ;;
     --purge) PURGE=1 ;;
+    --openrazer) OPENRAZER=1 ;;
     --help|-h)
       say "HoldMic installer."
       say "  bash bin/install                     install or update"
+      say "  bash bin/install --openrazer         also offer the openrazer group"
+      say "                                       (only for Razer devices driven by openrazer)"
       say "  bash bin/install --uninstall         remove HoldMic (keeps the config)"
       say "  bash bin/install --uninstall --purge remove the config too"
       exit 0
@@ -78,10 +127,17 @@ command -v sha256sum >/dev/null 2>&1 || die "This installer needs sha256sum."
 
 # ---------------------------------------------------------------- payload
 tmp_dir=$(mktemp -d)
-trap 'rm -rf "$tmp_dir"' EXIT
+trap cleanup EXIT
 
 say "Downloading HoldMic $HOLDMIC_VERSION."
-curl -fsSL "$HOLDMIC_URL" -o "$tmp_dir/$TARBALL"
+curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 300 \
+  --max-filesize "$MAX_DOWNLOAD_BYTES" "$HOLDMIC_URL" -o "$tmp_dir/$TARBALL"
+
+# curl enforces --max-filesize; this repeats the check before hashing.
+size=$(stat -c %s "$tmp_dir/$TARBALL")
+if [ "$size" -gt "$MAX_DOWNLOAD_BYTES" ]; then
+  die "The download is $size bytes, over the 20 MiB limit. Nothing was installed."
+fi
 
 say "Checking the download against the pinned SHA256."
 printf '%s  %s\n' "$HOLDMIC_SHA256" "$TARBALL" > "$tmp_dir/expected.sha256"
@@ -107,26 +163,60 @@ fi
 
 # ---------------------------------------------------------------- install
 mkdir -p "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
-install -m 755 "$payload/holdmic" "$BIN_DIR/holdmic"
+
+bin_stage=$(stage_file "$BIN_DIR")
+cp -- "$payload/holdmic" "$bin_stage"
+chmod 755 "$bin_stage"
+mv -fT -- "$bin_stage" "$BIN_DIR/holdmic"
+
+desktop_stage=$(stage_file "$DESKTOP_DIR")
 sed "s|^Exec=holdmic$|Exec=$BIN_DIR/holdmic|" \
-  "$payload/data/$APP_ID.desktop" > "$DESKTOP_DIR/$APP_ID.desktop"
-install -m 644 "$payload/data/icons/hicolor/scalable/apps/$APP_ID.svg" \
-  "$ICON_DIR/$APP_ID.svg"
+  "$payload/data/$APP_ID.desktop" > "$desktop_stage"
+chmod 644 "$desktop_stage"
+mv -fT -- "$desktop_stage" "$DESKTOP_DIR/$APP_ID.desktop"
+
+icon_stage=$(stage_file "$ICON_DIR")
+cp -- "$payload/data/icons/hicolor/scalable/apps/$APP_ID.svg" "$icon_stage"
+chmod 644 "$icon_stage"
+mv -fT -- "$icon_stage" "$ICON_DIR/$APP_ID.svg"
 
 # ---------------------------------------------------------------- groups
-# input is what lets HoldMic see the keyboard and mouse. openrazer is only
-# useful when the openrazer driver is installed.
+user=$(id -un)
+current_groups=$(id -nG "$user")
 added_groups=0
-current_groups=$(id -nG "$(id -un)")
-for group in input openrazer; do
-  getent group "$group" >/dev/null 2>&1 || continue
+
+is_member() {
   case " $current_groups " in
-    *" $group "*) continue ;;
+    *" $1 "*) return 0 ;;
   esac
-  say "Adding $(id -un) to the $group group with sudo usermod."
-  sudo usermod -aG "$group" "$(id -un)"
-  added_groups=1
-done
+  return 1
+}
+
+# input lets HoldMic read the keyboard and mouse in every app. It is permanent
+# and broad, so it is asked for, never assumed.
+if getent group input >/dev/null 2>&1 && ! is_member input; then
+  if ask_yes_no "HoldMic reads your keyboard and mouse so the push-to-talk shortcut works in every app. That needs permanent membership of the input group, which lets programs you run read input devices. Add $user to the input group? [y/N]"; then
+    say "Adding $user to the input group with sudo usermod."
+    sudo usermod -aG input "$user"
+    added_groups=1
+  else
+    say "Not adding $user to the input group. The push-to-talk shortcut will not work until you run: sudo usermod -aG input \$USER"
+    say "Then log out and back in."
+  fi
+fi
+
+# Razer devices driven by openrazer need their own group. It is opt in.
+if [ "$OPENRAZER" -eq 1 ] && ! is_member openrazer; then
+  if ! getent group openrazer >/dev/null 2>&1; then
+    say "The openrazer group does not exist on this system; skipping it."
+  elif ask_yes_no "HoldMic can use Razer devices through openrazer, which needs membership of the openrazer group. Add $user to the openrazer group? [y/N]"; then
+    say "Adding $user to the openrazer group with sudo usermod."
+    sudo usermod -aG openrazer "$user"
+    added_groups=1
+  else
+    say "Not adding $user to the openrazer group. HoldMic will not see Razer devices through openrazer."
+  fi
+fi
 
 # ---------------------------------------------------------------- start
 "$BIN_DIR/holdmic" ctl quit >/dev/null 2>&1 || true
