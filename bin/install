@@ -3,27 +3,41 @@
 #
 #   omarchy plugin add <repo> --enable, then Install HoldMic in the popup.
 #
-# It downloads the HoldMic app release published on this plugin's GitHub,
-# checks it against the pinned hash below, installs the libraries the app
-# links against, and puts the binary, its desktop entry and its icon in the
-# user's own directories. The plugin's popup runs it in Omarchy's floating
-# terminal, so the sudo prompts belong to that terminal.
+# The binary it installs is built from app/ in this repository by
+# scripts/release.sh and published on this plugin's releases, then checked
+# against the pinned hash below. With --from-source the same app/ is built on
+# this machine instead of downloaded, with cargo and the build libraries.
+#
+# Either way it installs the libraries the app links against and puts the
+# binary, its desktop entry and its icon in the user's own directories. The
+# plugin's popup runs it in Omarchy's floating terminal, so the sudo prompts
+# belong to that terminal.
 #
 # HoldMic reads the keyboard and mouse through the input group. That is
 # permanent access to input devices, so the installer asks before adding it.
 # The openrazer group is only offered with --openrazer.
 #
-# Options: --uninstall, --purge (with --uninstall), --openrazer.
+# Options: --uninstall, --purge (with --uninstall), --openrazer, --from-source.
 set -euo pipefail
 
-HOLDMIC_VERSION="0.1.0"
-HOLDMIC_SHA256="de8fd371c1cf2dc1685f53e97fb67269af9fdb884ca995dceb57b9fc14d9271b"
-HOLDMIC_URL="https://github.com/stovness/holdmic-omarchy/releases/download/holdmic-v${HOLDMIC_VERSION}/holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
+HOLDMIC_VERSION="0.3.0"
+HOLDMIC_SHA256="d31a21449c30f0999e8d9ce0be1f36c54ceeef0316123a0083e8958a8d3961b8"
+HOLDMIC_URL="https://github.com/stovness/holdmic-omarchy/releases/download/v${HOLDMIC_VERSION}/holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
 
 APP_ID="uk.stov.HoldMic"
 TARBALL="holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
 # The release archive is about 2.1 MB. This is a hard ceiling, not a target.
 MAX_DOWNLOAD_BYTES=20971520
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+APP_DIR="$ROOT_DIR/app"
+BUILD_PACKAGES=(rust pkgconf base-devel gtk4 libadwaita libpulse)
+
+# Always empty in the published installer.
+PAYLOAD_TARBALL=""
+PROMPT_ANSWER=""
+
 
 HOME_DIR="${HOME:?HOME is not set}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
@@ -62,12 +76,16 @@ stage_file() {
 # or anything other than an explicit yes, means no.
 ask_yes_no() {
   local prompt="$1" answer=""
-  if ! exec 9<>/dev/tty 2>/dev/null; then
-    return 1
+  if [ -n "$PROMPT_ANSWER" ]; then
+    answer="$PROMPT_ANSWER"
+  else
+    if ! exec 9<>/dev/tty 2>/dev/null; then
+      return 1
+    fi
+    printf '%s ' "$prompt" >&9 || true
+    IFS= read -r answer <&9 || true
+    exec 9<&-
   fi
-  printf '%s ' "$prompt" >&9 || true
-  IFS= read -r answer <&9 || true
-  exec 9<&-
   case "$answer" in
     [yY]|[yY][eE][sS]) return 0 ;;
   esac
@@ -77,14 +95,17 @@ ask_yes_no() {
 UNINSTALL=0
 PURGE=0
 OPENRAZER=0
+FROM_SOURCE=0
 for arg in "$@"; do
   case "$arg" in
     --uninstall) UNINSTALL=1 ;;
     --purge) PURGE=1 ;;
     --openrazer) OPENRAZER=1 ;;
+    --from-source) FROM_SOURCE=1 ;;
     --help|-h)
       say "HoldMic installer."
-      say "  bash bin/install                     install or update"
+      say "  bash bin/install                     install or update from the release"
+      say "  bash bin/install --from-source       build app/ on this machine instead"
       say "  bash bin/install --openrazer         also offer the openrazer group"
       say "                                       (only for Razer devices driven by openrazer)"
       say "  bash bin/install --uninstall         remove HoldMic (keeps the config)"
@@ -114,39 +135,79 @@ fi
 # ---------------------------------------------------------------- platform
 # Omarchy is Arch. Anything without pacman is a different conversation.
 command -v pacman >/dev/null 2>&1 \
-  || die "This installer is for Omarchy, where pacman is the package manager. On other distributions use the installer from https://github.com/stovness/holdmic"
+  || die "This installer is for Omarchy, where pacman is the package manager."
 
-if [ "$(uname -m)" != "x86_64" ]; then
-  say "HoldMic publishes a prebuilt x86_64 binary only; this machine is $(uname -m)."
-  exit 1
-fi
-
-command -v curl >/dev/null 2>&1 || die "This installer needs curl."
-command -v tar >/dev/null 2>&1 || die "This installer needs tar."
-command -v sha256sum >/dev/null 2>&1 || die "This installer needs sha256sum."
-
-# ---------------------------------------------------------------- payload
+# ---------------------------------------------------------------- source
+# The tag of the release is this plugin's own, and --from-source never
+# downloads anything: cargo fetches the locked crates and nothing else.
 tmp_dir=$(mktemp -d)
 trap cleanup EXIT
 
-say "Downloading HoldMic $HOLDMIC_VERSION."
-curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 300 \
-  --max-filesize "$MAX_DOWNLOAD_BYTES" "$HOLDMIC_URL" -o "$tmp_dir/$TARBALL"
+payload=""
+binary=""
+if [ "$FROM_SOURCE" -eq 1 ]; then
+  [ -f "$APP_DIR/Cargo.toml" ] \
+    || die "The app source is missing: $APP_DIR/Cargo.toml. Run this from the plugin directory."
+  command -v omarchy-pkg-add >/dev/null 2>&1 \
+    || die "This installer needs omarchy-pkg-add to install the build tools."
 
-# curl enforces --max-filesize; this repeats the check before hashing.
-size=$(stat -c %s "$tmp_dir/$TARBALL")
-if [ "$size" -gt "$MAX_DOWNLOAD_BYTES" ]; then
-  die "The download is $size bytes, over the 20 MiB limit. Nothing was installed."
+  say "HoldMic will be built from $APP_DIR."
+  if ! ask_yes_no "Building from source needs the Rust toolchain and the build libraries (${BUILD_PACKAGES[*]}), installed with omarchy-pkg-add. Install them? [y/N]"; then
+    die "Nothing was installed. Run bin/install without --from-source to install the prebuilt release, or install ${BUILD_PACKAGES[*]} yourself and try again."
+  fi
+
+  say "Installing ${BUILD_PACKAGES[*]} with omarchy-pkg-add."
+  omarchy-pkg-add "${BUILD_PACKAGES[@]}"
+  command -v cargo >/dev/null 2>&1 \
+    || die "cargo is not on your PATH after installing rust. Log out and back in, then run this again."
+
+  build_dir="${XDG_CACHE_HOME:-$HOME_DIR/.cache}/holdmic-build"
+  mkdir -p "$build_dir"
+  say "Building HoldMic $HOLDMIC_VERSION from source. This takes a few minutes."
+  ( cd "$APP_DIR" && CARGO_TARGET_DIR="$build_dir/target" \
+    cargo build --release --locked ) \
+    || die "The build failed. Nothing was installed."
+  payload="$APP_DIR"
+  binary="$build_dir/target/release/holdmic"
+  [ -x "$binary" ] || die "The build did not produce $binary. Nothing was installed."
+else
+  if [ "$(uname -m)" != "x86_64" ]; then
+    say "HoldMic publishes a prebuilt x86_64 binary only; this machine is $(uname -m)."
+    say "Build it here instead: bash bin/install --from-source"
+    exit 1
+  fi
+
+  command -v curl >/dev/null 2>&1 || die "This installer needs curl."
+  command -v tar >/dev/null 2>&1 || die "This installer needs tar."
+  command -v sha256sum >/dev/null 2>&1 || die "This installer needs sha256sum."
+
+  if [ -n "$PAYLOAD_TARBALL" ]; then
+    [ -f "$PAYLOAD_TARBALL" ] \
+      || die "The local tarball does not exist: $PAYLOAD_TARBALL"
+    cp -- "$PAYLOAD_TARBALL" "$tmp_dir/$TARBALL"
+  else
+    say "Downloading HoldMic $HOLDMIC_VERSION."
+    curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 300 \
+      --max-filesize "$MAX_DOWNLOAD_BYTES" "$HOLDMIC_URL" -o "$tmp_dir/$TARBALL"
+  fi
+
+  # curl enforces --max-filesize, and this repeats the check in case the file
+  # came from somewhere else.
+  size=$(stat -c %s "$tmp_dir/$TARBALL")
+  if [ "$size" -gt "$MAX_DOWNLOAD_BYTES" ]; then
+    die "The download is $size bytes, over the 20 MiB limit. Nothing was installed."
+  fi
+
+  say "Checking the download against the pinned SHA256."
+  printf '%s  %s\n' "$HOLDMIC_SHA256" "$TARBALL" > "$tmp_dir/expected.sha256"
+  ( cd "$tmp_dir" && sha256sum -c expected.sha256 >/dev/null ) \
+    || die "Checksum verification failed: the download is not the HoldMic release. Nothing was installed."
+
+  mkdir -p "$tmp_dir/extract"
+  tar -xzf "$tmp_dir/$TARBALL" -C "$tmp_dir/extract"
+  payload="$tmp_dir/extract"
+  binary="$payload/holdmic"
 fi
-
-say "Checking the download against the pinned SHA256."
-printf '%s  %s\n' "$HOLDMIC_SHA256" "$TARBALL" > "$tmp_dir/expected.sha256"
-( cd "$tmp_dir" && sha256sum -c expected.sha256 >/dev/null ) \
-  || die "Checksum verification failed: the download is not the HoldMic release. Nothing was installed."
-
-mkdir -p "$tmp_dir/extract"
-tar -xzf "$tmp_dir/$TARBALL" -C "$tmp_dir/extract"
-payload="$tmp_dir/extract"
 
 # ---------------------------------------------------------------- packages
 # Only the libraries the app links against, and only when one is missing.
@@ -157,7 +218,7 @@ if ! pacman -T gtk4 libadwaita libpulse >/dev/null 2>&1; then
 fi
 
 # The binary must run against this machine's libraries.
-if ! "$payload/holdmic" --version >/dev/null 2>&1; then
+if ! "$binary" --version >/dev/null 2>&1; then
   die "HoldMic does not run on this system: it needs GTK 4.12 or newer, libadwaita 1.5 or newer and libpulse."
 fi
 
@@ -165,7 +226,7 @@ fi
 mkdir -p "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 
 bin_stage=$(stage_file "$BIN_DIR")
-cp -- "$payload/holdmic" "$bin_stage"
+cp -- "$binary" "$bin_stage"
 chmod 755 "$bin_stage"
 mv -fT -- "$bin_stage" "$BIN_DIR/holdmic"
 
