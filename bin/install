@@ -20,8 +20,8 @@
 # Options: --uninstall, --purge (with --uninstall), --openrazer, --from-source.
 set -euo pipefail
 
-HOLDMIC_VERSION="0.3.0"
-HOLDMIC_SHA256="d31a21449c30f0999e8d9ce0be1f36c54ceeef0316123a0083e8958a8d3961b8"
+HOLDMIC_VERSION="0.3.1"
+HOLDMIC_SHA256="f622ba7ae3873b278535a3375009ce3edf6098f70f5c0fb2309b95fafc70efea"
 HOLDMIC_URL="https://github.com/stovness/holdmic-omarchy/releases/download/v${HOLDMIC_VERSION}/holdmic-${HOLDMIC_VERSION}-x86_64-linux.tar.gz"
 
 APP_ID="uk.stov.HoldMic"

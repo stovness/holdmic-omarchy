@@ -10,7 +10,7 @@ It asks where on the bar to put the widget. The default is the right section.
 
 Click the HoldMic icon and choose Install HoldMic. A terminal opens, asks for your password once, and installs the app.
 
-The app ships in this repo under `app/`. The Install button downloads the release built from it by `scripts/release.sh` and checks it against a pinned SHA256. To build it on your own machine instead, which needs rust plus the GTK 4, libadwaita and libpulse development packages:
+The app ships in this repo under `app/`. The Install button downloads the release built from it by `scripts/release.sh` and checks it against a pinned SHA256. To build it on your own machine instead, which needs rust plus the GTK 4, libadwaita and libpulse development packages. With rustup, the toolchain pinned in `app/rust-toolchain.toml` is used automatically:
 
 ```sh
 bash ~/.config/omarchy/plugins/uk.stov.holdmic/bin/install --from-source
