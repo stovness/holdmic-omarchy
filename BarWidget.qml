@@ -47,9 +47,63 @@ BarWidget {
   // virtual source is untyped, so its mute comes from UntypedInput (wpctl).
   readonly property var source: Pipewire.defaultAudioSource
   readonly property bool viaWpctl: UntypedInput.active
-  readonly property bool muted: root.viaWpctl
+  readonly property bool defaultMuted: root.viaWpctl
     ? (!UntypedInput.known || UntypedInput.muted)
     : (root.source && root.source.audio ? root.source.audio.muted : true)
+  readonly property bool defaultKnown: root.source
+    ? (root.viaWpctl ? UntypedInput.known : !!root.source.audio)
+    : false
+  // name -> muted for sources Quickshell cannot type, from the service's last
+  // pactl listing.
+  readonly property var sourceStates: root.service && root.service.sourceStates
+    ? root.service.sourceStates : ({})
+
+  // Every target input with its state. A typed node carries it; the default
+  // uses UntypedInput; another untyped source uses the service's listing. An
+  // unread state counts as live, so the icon never claims muted while a mic
+  // might be open.
+  readonly property var inputRows: {
+    var nodes = Pipewire.nodes ? Pipewire.nodes.values : []
+    var states = root.sourceStates || ({})
+    var defaultName = root.source ? String(root.source.name || "") : ""
+    var rows = []
+    var seen = []
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i]
+      if (!node || node.isStream || node.isSink) continue
+      var name = String(node.name || "")
+      if (name === "" || Model.isMonitorSourceName(name)) continue
+      var muted = false
+      var known = false
+      if (node.audio) {
+        muted = node.audio.muted === true
+        known = true
+      } else if (root.source && name === defaultName) {
+        muted = root.defaultKnown ? root.defaultMuted : false
+        known = true
+      } else if (Object.prototype.hasOwnProperty.call(states, name)) {
+        muted = states[name] === true
+        known = true
+      }
+      if (!known) continue
+      seen.push(name)
+      rows.push({ id: node.id, name: name, muted: muted, monitor: false })
+    }
+    if (root.source && root.source.id > 0 && seen.indexOf(defaultName) === -1)
+      rows.push({
+        id: root.source.id,
+        name: defaultName,
+        muted: root.defaultKnown ? root.defaultMuted : false,
+        monitor: false
+      })
+    return rows
+  }
+  readonly property var defaultRow: root.source ? ({
+    id: root.source.id,
+    name: String(root.source.name || ""),
+    muted: root.defaultKnown ? root.defaultMuted : false
+  }) : null
+  readonly property bool muted: Model.targetMuted(root.inputRows, root.muteTarget, root.defaultRow)
   readonly property bool live: !root.muted
 
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground

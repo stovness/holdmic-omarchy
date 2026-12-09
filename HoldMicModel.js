@@ -402,6 +402,80 @@ function bindConflict(bindsText, chordText) {
   return null
 }
 
+// ---- idle target state ----------------------------------------------------
+//
+// The icon and idle enforcement work on the chosen target set, not only the
+// default input: with allInputs, one live physical mic behind a muted virtual
+// default is still a live microphone.
+//
+// A row is { id, name, muted, monitor }. defaultInput is the row for the
+// default source; its `muted` overrides the matching row, which is how an
+// unknown state is passed in as live.
+
+function targetRows(inputs, target, defaultInput) {
+  var list = Array.isArray(inputs) ? inputs : []
+  var def = defaultInput || null
+  var chosen = []
+  var seen = []
+
+  function isDefault(row) {
+    if (!def || !row) return false
+    if (def.id !== undefined && def.id !== null && row.id !== undefined && row.id !== null)
+      return Number(row.id) === Number(def.id)
+    return !!def.name && String(row.name || "") === String(def.name)
+  }
+
+  function add(row) {
+    var key = (row.id !== undefined && row.id !== null) ? "id:" + row.id : "name:" + String(row.name || "")
+    if (seen.indexOf(key) !== -1) return
+    seen.push(key)
+    chosen.push(row)
+  }
+
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i]
+    if (!row || row.monitor) continue
+    if (target === "defaultInput") {
+      if (isDefault(row)) add({ id: row.id, name: row.name, muted: def ? def.muted === true : row.muted === true })
+    } else if (isDefault(row) && def) {
+      add({ id: row.id, name: row.name, muted: def.muted === true })
+    } else {
+      add(row)
+    }
+  }
+
+  if (def) {
+    var hasDefault = false
+    for (var j = 0; j < chosen.length; j++)
+      if (isDefault(chosen[j])) hasDefault = true
+    if (!hasDefault && (target === "defaultInput"
+        || (def.id !== undefined && def.id !== null) || def.name))
+      add({ id: def.id, name: def.name, muted: def.muted === true })
+  }
+  return chosen
+}
+
+// The ids in the target set that are live right now.
+function inputsToMute(inputs, target, defaultInput) {
+  var rows = targetRows(inputs, target, defaultInput)
+  var ids = []
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i]
+    if (row.muted) continue
+    if (row.id === undefined || row.id === null) continue
+    ids.push(row.id)
+  }
+  return ids
+}
+
+// True only when every input in the target set is muted (or there is none).
+function targetMuted(inputs, target, defaultInput) {
+  var rows = targetRows(inputs, target, defaultInput)
+  for (var i = 0; i < rows.length; i++)
+    if (!rows[i].muted) return false
+  return true
+}
+
 // Quickshell's peak is the cube root of the sample amplitude, which is 20 *
 // log10 of the linear amplitude in decibels. The same mapping, and the same
 // -45..-15 dBFS span, as the shell's recording indicator, so a quiet room
@@ -512,6 +586,9 @@ if (typeof module !== "undefined") {
     RELEASE_DELAY_MAX: RELEASE_DELAY_MAX,
     delayValue: delayValue,
     releasePlan: releasePlan,
+    targetRows: targetRows,
+    inputsToMute: inputsToMute,
+    targetMuted: targetMuted,
     chord: chord,
     normalize: normalize,
     merged: merged,

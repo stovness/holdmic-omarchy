@@ -86,6 +86,11 @@ Item {
   readonly property bool defaultMuted: viaWpctl
     ? (!UntypedInput.known || UntypedInput.muted)
     : (root.defaultSource && root.defaultSource.audio ? root.defaultSource.audio.muted : true)
+  // Whether the default's mute state has actually been read. Until it has,
+  // enforcement treats it as live rather than assuming it is muted.
+  readonly property bool defaultKnown: root.defaultSource
+    ? (root.viaWpctl ? UntypedInput.known : !!root.defaultSource.audio)
+    : false
   // "muted", "live" or "held"; the widget shows held as live.
   readonly property string micState: root.held ? "held" : (root.defaultMuted ? "muted" : "live")
 
@@ -507,7 +512,11 @@ Item {
     if (root.mode !== "pushToTalk" || root.held) return
     // The release delay owns the mute until it fires.
     if (releaseTimer.running) return
-    if (!root.defaultMuted) root.requestMute(false)
+    if (root.enforceQueued) return
+    // Check the whole target set, not just the default: a muted virtual
+    // default can hide a live physical mic behind it.
+    root.enforceQueued = true
+    root.enqueue({ kind: "enforce" })
   }
 
   // ---- mute actions -------------------------------------------------------
@@ -519,6 +528,15 @@ Item {
   property var actionQueue: []
   property bool busy: false
   property var listCallback: null
+  // One idle-enforcement action at a time; a burst of device changes folds
+  // into the action already queued.
+  property bool enforceQueued: false
+  // name -> muted for every non-monitor source, from the last pactl list.
+  // The widget uses it for sources Quickshell cannot type.
+  property var sourceStates: ({})
+  // id -> name from the last input listing, so an action can update the
+  // untyped sources' published state without another listing.
+  property var entryNames: ({})
 
   function requestMute(record) {
     root.enqueue({ kind: "mute", record: record === true })
@@ -546,9 +564,33 @@ Item {
     if (root.busy || root.actionQueue.length === 0) return
     var action = root.actionQueue.shift()
     root.busy = true
+    if (action.kind === "enforce") {
+      root.enforceQueued = false
+      // A press or a release delay that arrived after the request owns the
+      // microphone now; do not mute it from under them.
+      if (root.held || root.mode !== "pushToTalk" || releaseTimer.running) {
+        root.finishAction()
+        return
+      }
+      if (root.muteTarget === "defaultInput") {
+        var source = root.defaultSource
+        if (!source || !(source.id > 0) || (root.defaultKnown && root.defaultMuted)) {
+          root.finishAction()
+          return
+        }
+        root.lastInputIds = [source.id]
+        root.setMute([source.id], true)
+        return
+      }
+      root.listSources(function(sources) {
+        root.applyEnforce(sources)
+      })
+      return
+    }
     if (action.kind === "restore") {
       var tracked = root.mutedByUs.slice()
       root.mutedByUs = []
+      root.markSourceStates(tracked, false)
       root.setMute(tracked, false)
       return
     }
@@ -572,15 +614,25 @@ Item {
       root.finishAction()
       return
     }
-    if (action.kind === "mute" && action.record && !root.defaultMuted) root.remember([source.id])
+    // An unread mute state is treated as live, so the press records it and a
+    // push-to-mute release restores it.
+    if (action.kind === "mute" && action.record
+        && !(root.defaultKnown && root.defaultMuted)) root.remember([source.id])
     root.lastInputIds = [source.id]
+    if (String(source.name || "") !== "") {
+      var known = ({})
+      for (var k in root.entryNames) known[k] = root.entryNames[k]
+      known[source.id] = String(source.name || "")
+      root.entryNames = known
+    }
+    root.markSourceStates([source.id], action.kind === "mute")
     root.setMute([source.id], action.kind === "mute")
   }
 
-  // [{ id, muted }] for every non-monitor input. pactl names them (including
-  // virtual sources Quickshell cannot type); the PipeWire model supplies the
-  // node id wpctl needs. A source without a node is dropped rather than
-  // guessed at.
+  // [{ id, name, muted }] for every non-monitor input. pactl names them
+  // (including virtual sources Quickshell cannot type); the PipeWire model
+  // supplies the node id wpctl needs. Typed nodes are added even when pactl
+  // has not caught up, so a just-appeared mic is enforced too.
   function inputEntries(sources) {
     var entries = []
     var seen = []
@@ -593,23 +645,67 @@ Item {
       seen.push(node.id)
       entries.push({
         id: node.id,
+        name: String(source.name),
         muted: node.audio ? node.audio.muted === true : source.muted === true
       })
     }
-    if (entries.length === 0) {
-      // pactl is missing or the model has not caught up: every typed input
-      // still gets changed, which is the part that matters.
-      for (var n = 0; n < root.deviceNodes.length; n++) {
-        var typed = root.deviceNodes[n]
-        if (!typed || !typed.audio || !(typed.id > 0) || seen.indexOf(typed.id) !== -1) continue
-        seen.push(typed.id)
-        entries.push({ id: typed.id, muted: typed.audio.muted === true })
-      }
+    for (var n = 0; n < root.deviceNodes.length; n++) {
+      var typed = root.deviceNodes[n]
+      if (!typed || !typed.audio || !(typed.id > 0) || seen.indexOf(typed.id) !== -1) continue
+      if (Model.isMonitorSourceName(typed.name)) continue
+      seen.push(typed.id)
+      entries.push({ id: typed.id, name: String(typed.name || ""), muted: typed.audio.muted === true })
     }
     var current = root.defaultSource
     if (current && current.id > 0 && seen.indexOf(current.id) === -1)
-      entries.push({ id: current.id, muted: root.defaultMuted })
+      entries.push({
+        id: current.id,
+        name: String(current.name || ""),
+        muted: root.defaultKnown ? root.defaultMuted : false
+      })
+    var names = ({})
+    for (var e = 0; e < entries.length; e++) names[entries[e].id] = entries[e].name
+    root.entryNames = names
     return entries
+  }
+
+  function defaultRow() {
+    var source = root.defaultSource
+    if (!source || !(source.id > 0)) return null
+    return {
+      id: source.id,
+      name: String(source.name || ""),
+      muted: root.defaultKnown ? root.defaultMuted : false
+    }
+  }
+
+  // Idle in push-to-talk with allInputs: mute whichever target inputs are
+  // live, including one that just appeared.
+  function applyEnforce(sources) {
+    var entries = root.inputEntries(sources)
+    root.lastInputIds = entries.map(function(entry) { return entry.id })
+    var ids = Model.inputsToMute(entries, "allInputs", root.defaultRow())
+    if (ids.length === 0) {
+      root.finishAction()
+      return
+    }
+    root.markSourceStates(ids, true)
+    root.setMute(ids, true)
+  }
+
+  function markSourceStates(ids, muted) {
+    if (!ids || ids.length === 0) return
+    var names = root.entryNames || ({})
+    var next = ({})
+    var changed = false
+    for (var key in root.sourceStates) next[key] = root.sourceStates[key]
+    for (var i = 0; i < ids.length; i++) {
+      var name = names[ids[i]]
+      if (!name) continue
+      next[name] = muted === true
+      changed = true
+    }
+    if (changed) root.sourceStates = next
   }
 
   function applyAllInputs(sources, action) {
@@ -632,6 +728,7 @@ Item {
     } else if (action.kind === "open") {
       root.mutedByUs = []
     }
+    root.markSourceStates(change, action.kind === "mute")
     root.setMute(change, action.kind === "mute")
   }
 
@@ -725,7 +822,17 @@ Item {
     running: false
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.pactlSources = Model.parsePactlSources(text)
+      onStreamFinished: {
+        var parsed = Model.parsePactlSources(text)
+        var states = ({})
+        for (var i = 0; i < parsed.length; i++) {
+          var source = parsed[i]
+          if (!source || source.monitor || !source.name) continue
+          states[source.name] = source.muted === true
+        }
+        root.sourceStates = states
+        root.pactlSources = parsed
+      }
     }
     onExited: function(exitCode) {
       var sources = exitCode === 0 ? root.pactlSources : []
