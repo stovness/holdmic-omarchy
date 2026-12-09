@@ -2,280 +2,391 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import Quickshell
+import Quickshell.Io
+import Quickshell.Services.Pipewire
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "HoldMicModel.js" as Model
 
-// HoldMic in the Omarchy bar: the pixel mic mark and a popup with the live
-// state, the shortcuts and the switches that matter. The mark is red with a
-// slash while muted, the accent while the key is held, and the bar foreground
-// while push-to-talk is off.
+// HoldMic in the Omarchy bar: a muted mic-off glyph at rest, an accent mic in a
+// soft pill while the input is open, a thin level line under it while it hears
+// something, and a small warning dot when the push-to-talk key could not be
+// registered. Left click opens the small settings card; the shortcut (or the
+// toggle key) is what changes the microphone, never a click on the icon.
 //
-// The plugin service runs `holdmic ctl watch --client omarchy` once per shell,
-// so this widget only reads it, builds the popup and sends clicks back. When
-// the app is not running the mark stays dimmed and the tooltip says so.
+// Everything visual is the host's own: BarIconButton for the slot, sizing,
+// hover, press and tooltip; the Nerd Font mic glyph the built-in Microphone
+// widget uses; Commons.Color and Style for every colour and measurement. The
+// widget has the same footprint in all three states, so its neighbours never
+// move.
 BarWidget {
   id: root
 
-  moduleName: "uk.stov.holdmic"
-  // The bar injects underFullscreen only for widgets that ask for it.
-  property bool acceptsUnderFullscreen: true
+  moduleName: Model.PLUGIN_ID
   property bool opened: false
 
   // The shell creates the service when the plugin loads and shares it here.
-  readonly property var service: bar && bar.shell
+  readonly property var service: bar && bar.shell && typeof bar.shell.serviceFor === "function"
     ? bar.shell.serviceFor(root.moduleName) : null
-  readonly property bool connected: service ? service.connected === true : false
-  readonly property bool installed: service ? service.installed !== false : true
-  readonly property bool notInstalled: !root.installed
-  readonly property string micState: service ? service.micState : "muted"
-  readonly property bool pttOn: service ? service.pttOn : true
-  readonly property var binds: service ? service.binds : []
-  readonly property var firstMics: root.binds.length > 0 && root.binds[0] ? root.binds[0].mics : "all"
-  readonly property int releaseDelay: service ? service.releaseDelay : 0
-  readonly property bool soundCues: service ? service.soundCues : true
-  readonly property real level: service ? service.level : 0
+  readonly property var localSettings: Model.normalize(root.settings)
 
-  // ---- Install ----
-  // This plugin's own installer. Qt.resolvedUrl resolves against this file,
-  // the way the other Omarchy plugins find their own scripts; the file URL is
-  // decoded and stripped down to a plain path the terminal can run.
-  readonly property string installerPath: decodeURIComponent(
-    String(Qt.resolvedUrl("bin/install")).replace(/^file:\/\//, ""))
+  readonly property string mode: root.service ? root.service.mode : root.localSettings.mode
+  readonly property string muteTarget: root.service ? root.service.muteTarget : root.localSettings.muteTarget
+  readonly property bool hasKey: root.service ? root.service.hasKey : root.localSettings.hasKey
+  readonly property int releaseDelay: root.service ? root.service.releaseDelayMs : root.localSettings.releaseDelayMs
+  readonly property string keyLabel: root.service ? root.service.keyLabel : Model.keyLabel(root.localSettings.chord)
+  readonly property string toggleLabel: root.service ? root.service.toggleLabel : Model.keyLabel(root.localSettings.toggleChord)
+  readonly property bool held: root.service ? root.service.held === true : false
+  readonly property bool pttUnavailable: root.service ? root.service.bindsOk === false : false
+  readonly property string pttProblem: root.service ? String(root.service.bindError || "") : ""
+  readonly property string muteProblem: root.service ? String(root.service.lastError || "") : ""
 
-  // The one command the popup shows and copies. It is the installer above run
-  // with bash, so the text on screen and the text in the terminal are the
-  // same.
-  // BEGIN install-command
-  readonly property string installCommand: 'bash ' + Util.shellQuote(root.installerPath)
-  // END install-command
-
-  // One installer at a time: a click sets this, the app appearing or ten
-  // minutes clears it again.
-  property bool installing: false
-  // "Copy command" answers with "Copied" for two seconds.
-  property bool copied: false
+  // The default input, read the way the built-in Microphone widget reads it: a
+  // virtual source is untyped, so its mute comes from UntypedInput (wpctl).
+  readonly property var source: Pipewire.defaultAudioSource
+  readonly property bool viaWpctl: UntypedInput.active
+  readonly property bool muted: root.viaWpctl
+    ? (!UntypedInput.known || UntypedInput.muted)
+    : (root.source && root.source.audio ? root.source.audio.muted : true)
+  readonly property bool live: !root.muted
 
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: Commons.Color.urgent
   readonly property color popupText: Commons.Color.popups.text
-  readonly property color popupDim: Qt.rgba(popupText.r, popupText.g, popupText.b, 0.62)
+  readonly property color popupDim: Qt.rgba(root.popupText.r, root.popupText.g, root.popupText.b, 0.62)
   readonly property string family: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
+  // The at-rest mic is the bar's own ink, held back so live reads at a glance.
+  readonly property color mutedInk: Qt.rgba(
+    root.barForeground.r, root.barForeground.g, root.barForeground.b, 0.58)
 
-  readonly property string stateWord: root.micState === "live"
-    ? strings.t("state.live")
-    : root.micState === "off" ? strings.t("state.off") : strings.t("state.muted")
-  readonly property color stateColor: !root.connected || !root.installed
-    ? root.popupDim
-    : root.micState === "live" ? root.accent
-    : root.micState === "off" ? root.popupText : root.urgent
+  readonly property string glyph: root.muted ? "󰍭" : "󰍬"
+  readonly property string stateWord: root.held ? "HELD" : (root.muted ? "MUTED" : "LIVE")
+  readonly property color stateColor: root.held || root.live ? root.accent : root.popupText
 
-  // Held is accent, always-on is the bar foreground, muted is urgent red.
-  readonly property color glyphColor: !root.connected
-    ? root.barForeground
-    : root.micState === "live" ? root.accent
-    : root.micState === "muted" ? root.urgent : root.barForeground
+  // ---- tooltip ------------------------------------------------------------
+
+  readonly property string shortProblem: root.pttProblem.length > 56
+    ? root.pttProblem.slice(0, 53) + "..." : root.pttProblem
+
+  // Two short lines: the mode, then the state with the key. The tooltip is
+  // the first thing a new user reads, so it says all three. The icon is not a
+  // mute button: only the shortcut or the toggle key changes the microphone.
+  readonly property string tooltipText: {
+    var modeName = Model.modeLabel(root.mode)
+    if (root.pttUnavailable)
+      return modeName + "\nPTT off: " + (root.shortProblem || "shortcut not registered")
+        + " · left click for settings"
+    if (root.mode === "toggle") {
+      if (!root.hasKey) return modeName + "\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
+      return modeName + "\n" + (root.muted ? "Muted · press " + root.keyLabel + " to unmute"
+        : "Live · press " + root.keyLabel + " to mute")
+    }
+    if (root.held)
+      return modeName + "\n" + (root.mode === "pushToMute" ? "Muted · push-to-mute held" : "Live · listening")
+    if (!root.hasKey)
+      return modeName + "\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
+    if (root.mode === "pushToMute")
+      return modeName + "\n" + (root.muted ? "Muted" : "Live · hold " + root.keyLabel + " to mute")
+    if (root.live)
+      return modeName + "\nLive · listening"
+    return modeName + "\nMuted · hold " + root.keyLabel + " to talk"
+  }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
   function close() {
+    if (root.capturing !== "") root.cancelCapture()
     opened = false
   }
 
-  onUnderFullscreenChanged: if (underFullscreen) close()
+  // If the card is closed by anything else while a shortcut is being
+  // captured, put the old binds back.
+  onOpenedChanged: if (!root.opened && root.capturing !== "") root.cancelCapture()
 
-  // The app appearing ends the install guard early.
-  onInstalledChanged: if (root.installed) root.installing = false
+  // The spin box owns its value while the user edits it, so reassert it when
+  // the setting changes from anywhere else (`omarchy bar set`, another card).
+  onSettingsChanged: if (releaseField) releaseField.field.value = root.releaseDelay
 
-  function togglePtt() {
-    if (service) service.toggle()
+  // Writes settings back through the shell, which persists the whole entry.
+  function setSettings(next) {
+    if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
+    root.bar.shell.updateEntryInline(root.moduleName, next)
   }
 
-  function openSection(section) {
-    if (service) service.show(section)
-    close()
+  function setSetting(name, value) {
+    var next = Model.merged(root.settings)
+    next[name] = value
+    root.setSettings(next)
   }
 
-  // Installed but down: start the app. Already running: bring up the window.
-  function openHoldMic() {
-    if (!root.service) return
-    if (root.connected) root.service.show()
-    else Quickshell.execDetached(["holdmic"])
-    close()
+  // ---- shortcut capture ---------------------------------------------------
+  //
+  // The card is a KeyboardPanel, so it can take keyboard focus the way the
+  // shipped panels do. While capturing, the service removes the live binds so
+  // the key being pressed cannot fire push-to-talk, and a full-screen
+  // click-through overlay turns the next mouse button into a shortcut too.
+
+  property string capturing: ""      // "" | "key" | "toggle"
+  property bool checking: false
+  property string captureMessage: ""
+  property string pendingKind: ""
+  property string pendingKey: ""
+  property string pendingModifiers: ""
+  property string pendingChord: ""
+
+  function beginCapture(kind) {
+    if (root.checking || root.capturing !== "") return
+    root.capturing = kind
+    root.captureMessage = ""
+    if (root.service && typeof root.service.pauseBinds === "function") root.service.pauseBinds()
+    Qt.callLater(function() { if (root.opened) keyCatcher.forceActiveFocus() })
   }
 
-  // Install HoldMic in Omarchy's floating terminal, which presents the
-  // command it is about to run. The sudo prompt and stdin belong to that
-  // terminal, and the plugin's own installer does the rest.
-  function installInTerminal() {
-    if (root.installing) return
-    root.installing = true
-    installGuard.restart()
-    if (root.service && root.service.requestInstall) root.service.requestInstall()
-    // BEGIN install-argv
-    Util.execArgv([
-      "omarchy-launch-floating-terminal-with-presentation",
-      Util.shellQuote(root.installerPath)
-    ])
-    // END install-argv
-    close()
+  function cancelCapture() {
+    if (root.capturing === "" && !root.checking) return
+    checkTimeout.stop()
+    root.capturing = ""
+    root.checking = false
+    root.captureMessage = ""
+    root.pendingKind = ""
+    root.pendingKey = ""
+    root.pendingModifiers = ""
+    root.pendingChord = ""
+    if (root.service && typeof root.service.resumeBinds === "function") root.service.resumeBinds()
   }
 
-  // Copy command: same pattern as the shell's own panels, then answer on the
-  // row itself so the popup stays open.
-  function copyCommand() {
-    Quickshell.execDetached([
-      "bash",
-      "-c",
-      "printf %s " + Util.shellQuote(root.installCommand) + " | wl-copy"
-    ])
-    root.copied = true
-    copiedTimer.restart()
-  }
-
-  function tooltipText() {
-    if (!root.installed) return strings.t("tooltip.notInstalled")
-    if (!root.connected) return strings.t("tooltip.notRunning")
-    if (root.micState === "live") return strings.t("tooltip.live")
-    if (root.micState === "off") return strings.t("tooltip.off")
-    return strings.t("tooltip.muted")
-  }
-
-  function micsText(mics) {
-    if (mics === undefined || mics === null || mics === "all") return strings.t("mics.all")
-    if (Array.isArray(mics)) {
-      if (mics.length === 0) return strings.t("mics.none")
-      if (mics.length === 1) return String(mics[0])
-      return strings.tn("mics.count", mics.length).arg(Commons.I18n.formatNumber(mics.length))
-    }
-    return strings.t("mics.all")
-  }
-
-  // Green -> yellow -> red across the meter, the same stops as the app:
-  // yellow at -18 dBFS (0.75), red at -9 (0.9375).
-  function meterColour(t) {
-    const green = root.accent
-    const red = root.urgent
-    const yellow = Qt.rgba(
-      (green.r + red.r) / 2,
-      (green.g + red.g) / 2,
-      (green.b + red.b) / 2,
-      1
-    )
-    const yellowAt = 0.75
-    const redAt = 0.9375
-    if (t <= yellowAt) {
-      const k = t / yellowAt
-      return Qt.rgba(
-        green.r + (yellow.r - green.r) * k,
-        green.g + (yellow.g - green.g) * k,
-        green.b + (yellow.b - green.b) * k,
-        1
-      )
-    }
-    if (t <= redAt) {
-      const k = (t - yellowAt) / (redAt - yellowAt)
-      return Qt.rgba(
-        yellow.r + (red.r - yellow.r) * k,
-        yellow.g + (red.g - yellow.g) * k,
-        yellow.b + (red.b - yellow.b) * k,
-        1
-      )
-    }
-    return red
-  }
-
-  Commons.Translations {
-    id: strings
-    directory: Qt.resolvedUrl("i18n")
-  }
-
-  // 16x14 pixel microphone, the same mark as the window.
-  readonly property var micGrid: [
-    "......XXXX......",
-    ".....XXXXXX.....",
-    ".....XXXXXX.....",
-    ".....XXXXXX.....",
-    ".....XXXXXX.....",
-    ".....XXXXXX.....",
-    "..X..XXXXXX..X..",
-    "..X..XXXXXX..X..",
-    "..XX..XXXX..XX..",
-    "...XX......XX...",
-    "....XXXXXXXX....",
-    ".......XX.......",
-    ".......XX.......",
-    ".....XXXXXX....."
-  ]
-
-  Component {
-    id: barGlyph
-
-    Item {
-      id: glyph
-      readonly property real cell: 1.6
-      width: 16 * cell
-      height: 14 * cell
-
-      Repeater {
-        model: 16 * 14
-
-        Rectangle {
-          required property int index
-          readonly property int column: index % 16
-          readonly property int row: Math.floor(index / 16)
-          readonly property bool mic: root.micGrid[row].charAt(column) === "X"
-          readonly property bool slash: root.micState === "muted"
-            && row < 14 && (column === row + 1 || column === row + 2)
-          visible: mic || slash
-          x: column * glyph.cell
-          y: row * glyph.cell
-          width: glyph.cell
-          height: glyph.cell
-          color: root.glyphColor
-        }
+  function handleCaptureKey(event) {
+    if (root.capturing === "") {
+      if (event.key === Qt.Key_Escape) {
+        root.close()
+        event.accepted = true
       }
+      return
+    }
+    if (event.key === Qt.Key_Escape) {
+      root.cancelCapture()
+      event.accepted = true
+      return
+    }
+    if (root.checking) {
+      event.accepted = true
+      return
+    }
+    if (Model.isModifierKey(event.key)) {
+      event.accepted = true
+      return
+    }
+    var captured = Model.captureChord(event.key,
+      (event.modifiers & Qt.ShiftModifier) !== 0,
+      (event.modifiers & Qt.ControlModifier) !== 0,
+      (event.modifiers & Qt.AltModifier) !== 0,
+      (event.modifiers & Qt.MetaModifier) !== 0)
+    event.accepted = true
+    if (!captured) {
+      root.captureMessage = "That key cannot be used"
+      return
+    }
+    root.checkCapture(root.capturing, captured.key, captured.modifiers, captured.chord)
+  }
 
-      // Accent underline while the popup is open.
-      Rectangle {
-        visible: root.opened
-        anchors.bottom: parent.bottom
-        width: parent.width
-        height: 1
-        color: root.accent
-      }
+  function handleCaptureMouse(button) {
+    if (root.capturing === "" || root.checking) return
+    var key = ""
+    if (button === Qt.MiddleButton) key = "mouse:274"
+    else if (button === Qt.BackButton) key = "mouse:275"
+    else if (button === Qt.ForwardButton) key = "mouse:276"
+    if (key === "") {
+      root.captureMessage = "Use the middle, back or forward button"
+      return
+    }
+    root.checkCapture(root.capturing, key, "", key)
+  }
+
+  function checkCapture(kind, key, modifiers, chord) {
+    if (conflictProcess.running) {
+      root.captureMessage = "Still checking the last shortcut"
+      return
+    }
+    var current = Model.normalize(root.settings)
+    if (kind === "key" && chord === current.toggleChord) {
+      root.captureMessage = "Already the toggle key"
+      return
+    }
+    if (kind === "toggle" && chord === current.chord) {
+      root.captureMessage = "Already push-to-talk"
+      return
+    }
+    root.pendingKind = kind
+    root.pendingKey = key
+    root.pendingModifiers = modifiers
+    root.pendingChord = chord
+    root.captureMessage = ""
+    root.checking = true
+    conflictProcess.command = ["hyprctl", "-j", "binds"]
+    conflictProcess.running = true
+    checkTimeout.restart()
+  }
+
+  function finishConflict(text) {
+    if (!root.checking) return
+    checkTimeout.stop()
+    root.checking = false
+    var conflict = Model.bindConflict(text, root.pendingChord)
+    if (conflict) {
+      root.captureMessage = "Already bound: " + conflict.label
+      return
+    }
+    var next = Model.merged(root.settings)
+    if (root.pendingKind === "toggle") next.toggleKey = root.pendingChord
+    else {
+      next.key = root.pendingKey
+      next.modifiers = root.pendingModifiers
+    }
+    root.capturing = ""
+    root.captureMessage = ""
+    root.pendingKind = ""
+    root.pendingKey = ""
+    root.pendingModifiers = ""
+    root.pendingChord = ""
+    root.setSettings(next)
+    if (root.service && typeof root.service.resumeBinds === "function") root.service.resumeBinds()
+  }
+
+  Timer {
+    id: checkTimeout
+    interval: 2000
+    repeat: false
+    onTriggered: if (root.checking) root.finishConflict("")
+  }
+
+  Process {
+    id: conflictProcess
+    command: ["hyprctl", "-j", "binds"]
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishConflict(text)
+    }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) root.finishConflict("")
     }
   }
 
-  // The larger mark in the popup header, the same grid at a bigger cell.
-  component PopupMark: Item {
-    id: mark
-    readonly property real cell: 2.2
-    width: 16 * cell
-    height: 14 * cell
+  // ---- level --------------------------------------------------------------
+  //
+  // One peak monitor per typed input while live, so the line follows whichever
+  // microphone is loudest, not just the default source. A virtual filter-chain
+  // source is untyped and cannot be metered; the physical mic feeding it is
+  // metered directly. Device nodes are tracked so PwNode.audio is readable for
+  // the filter; only the typed ones become monitors.
+  //
+  // Quickshell names every peak monitor stream "quickshell-peak-monitor", and
+  // AudioNodes.isShellLevelMeter treats that name as the shell's own meter,
+  // not an app using the mic, so the built-in Microphone widget stays quiet.
 
-    Repeater {
-      model: 16 * 14
+  property real level: 0
+  // The highest mapped peak seen since the last 16 ms tick.
+  property real peakNow: 0
 
-      Rectangle {
-        required property int index
-        readonly property int column: index % 16
-        readonly property int row: Math.floor(index / 16)
-        readonly property bool mic: root.micGrid[row].charAt(column) === "X"
-        readonly property bool slash: root.micState === "muted"
-          && row < 14 && (column === row + 1 || column === row + 2)
-        visible: mic || slash
-        x: column * mark.cell
-        y: row * mark.cell
-        width: mark.cell
-        height: mark.cell
-        color: !root.connected || !root.installed
-          ? root.popupDim
-          : root.micState === "live" ? root.accent
-          : root.micState === "muted" ? root.urgent : root.popupText
-      }
+  readonly property var deviceNodes: {
+    var nodes = Pipewire.nodes ? Pipewire.nodes.values : []
+    var out = []
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i]
+      if (!node || node.isStream || node.isSink) continue
+      out.push(node)
+    }
+    return out
+  }
+
+  readonly property var monitorNames: {
+    var out = []
+    for (var i = 0; i < root.deviceNodes.length; i++) {
+      var node = root.deviceNodes[i]
+      if (Model.isMeterableNode(node)) out.push(String(node.name || ""))
+    }
+    return out
+  }
+
+  // Resolve by name rather than handing a PwNode to the model: PipeWire deletes
+  // nodes outright and a QObject held in a model can dangle while the delegate
+  // is built (the same reason the audio panel models primitive rows).
+  function nodeFor(name) {
+    var wanted = String(name || "")
+    for (var i = 0; i < root.deviceNodes.length; i++) {
+      var node = root.deviceNodes[i]
+      if (node && String(node.name || "") === wanted) return node
+    }
+    return null
+  }
+
+  function notePeak(peak) {
+    var value = Model.peakLevel(peak)
+    if (value > root.peakNow) root.peakNow = value
+  }
+
+  onLiveChanged: if (!root.live) {
+    root.level = 0
+    root.peakNow = 0
+  }
+
+  PwObjectTracker { objects: root.deviceNodes }
+
+  // Destroyed when not live, so nothing captures while muted. Hotplug adds and
+  // removes one delegate with the model.
+  Instantiator {
+    model: root.monitorNames
+    active: root.live
+    delegate: PwNodePeakMonitor {
+      required property var modelData
+      node: root.nodeFor(String(modelData))
+      enabled: root.live
+      onPeakChanged: root.notePeak(peak)
+    }
+  }
+
+  // Fast attack from the peak itself, a 150 ms linear fall, 60 fps while live.
+  Timer {
+    interval: 16
+    repeat: true
+    running: root.live && root.monitorNames.length > 0
+    onTriggered: {
+      root.level = Math.max(root.peakNow, root.level - 16 / 150)
+      root.peakNow = 0
+    }
+  }
+
+  // ---- bar slot -----------------------------------------------------------
+
+  Rectangle {
+    id: pill
+    z: -1
+    anchors.centerIn: button
+    width: Math.min(button.width, Style.bar.iconCanvas + Style.space(9))
+    height: Math.min(button.height, Style.bar.iconCanvas + Style.space(8))
+    radius: Style.cornerRadius
+    color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+    opacity: root.live ? 1 : 0
+
+    Behavior on opacity {
+      NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+    }
+
+    Rectangle {
+      id: levelBar
+      visible: root.live && root.monitorNames.length > 0 && root.level > 0.02
+      anchors.left: parent.left
+      anchors.bottom: parent.bottom
+      anchors.leftMargin: Style.space(2)
+      anchors.bottomMargin: Style.space(2)
+      height: 2
+      radius: 1
+      width: Math.max(1, (parent.width - Style.space(4)) * root.level)
+      color: root.accent
     }
   }
 
@@ -283,54 +394,95 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    iconComponent: barGlyph
-    active: root.opened
-    useActiveColor: false
-    dimmed: !root.connected
-    tooltipText: root.tooltipText()
+    text: root.glyph
+    active: root.live
+    activeColor: root.accent
+    foreground: root.muted ? root.mutedInk : root.barForeground
+    tooltipText: root.tooltipText
 
+    // Left click is the settings card. Right click is left unhandled: the
+    // icon is not a mute button any more.
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.MiddleButton) root.togglePtt()
-      else if (mouseButton === Qt.LeftButton) root.opened = !root.opened
+      if (mouseButton === Qt.LeftButton) root.opened = !root.opened
     }
   }
 
-  PopupCard {
+  // PTT is off, not the widget: a dot, not a different glyph.
+  Rectangle {
+    id: badge
+    width: Style.space(4)
+    height: width
+    radius: width / 2
+    color: root.urgent
+    opacity: root.pttUnavailable ? 1 : 0
+    anchors.right: button.right
+    anchors.top: button.top
+    anchors.rightMargin: Style.space(2)
+    anchors.topMargin: Style.space(2)
+
+    Behavior on opacity {
+      NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+    }
+  }
+
+  // ---- settings card ------------------------------------------------------
+
+  KeyboardPanel {
     id: popup
     anchorItem: button
     bar: root.bar
     owner: root
     open: root.opened
-    contentWidth: popup.fittedContentWidth(Style.space(340))
-    contentHeight: popup.fittedContentHeight(contentColumn.implicitHeight, Style.space(560))
+    // KeyboardPanel primes layer-shell focus; this is the item inside the
+    // card that receives the key presses.
+    focusTarget: keyCatcher
+    contentWidth: popup.fittedContentWidth(Style.space(300))
+    contentHeight: popup.fittedContentHeight(card.implicitHeight, Style.space(520))
+
+    Item {
+      id: keyCatcher
+      width: 0
+      height: 0
+      focus: true
+      Keys.priority: Keys.BeforeItem
+      Keys.onPressed: function(event) { root.handleCaptureKey(event) }
+    }
 
     Column {
-      id: contentColumn
-      width: parent ? parent.width : Style.space(340)
-      spacing: Style.space(8)
+      id: card
+      // The controls are inert while a shortcut is being captured; the
+      // key catcher above and the full-screen overlay handle the input.
+      enabled: root.capturing === "" && !root.checking
+      width: parent ? parent.width : Style.space(300)
+      spacing: Style.space(4)
 
-      // ---- Header: mark, name, state caption, push-to-talk switch ----
+      // Header: the same glyph, the state, and the mode in one line.
       Item {
         width: parent.width
-        implicitHeight: Math.max(mark.height, labels.implicitHeight, toggle.implicitHeight)
+        implicitHeight: Math.max(mark.implicitHeight, header.implicitHeight) + Style.space(6)
 
-        PopupMark {
+        Text {
           id: mark
           anchors.left: parent.left
           anchors.verticalCenter: parent.verticalCenter
+          text: root.glyph
+          textFormat: Text.PlainText
+          color: root.stateColor
+          font.family: root.family
+          font.pixelSize: Style.font.heading
         }
 
         Column {
-          id: labels
+          id: header
           anchors.left: mark.right
-          anchors.leftMargin: Style.space(12)
-          anchors.right: toggle.left
-          anchors.rightMargin: Style.space(12)
+          anchors.leftMargin: Style.space(8)
+          anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(2)
+          spacing: Style.space(1)
 
           Text {
-            text: strings.t("popup.title")
+            width: parent.width
+            text: "HoldMic"
             textFormat: Text.PlainText
             color: root.popupText
             font.family: root.family
@@ -339,222 +491,262 @@ BarWidget {
           }
 
           Text {
-            text: !root.installed
-              ? strings.t("state.notInstalled")
-              : root.connected ? root.stateWord : strings.t("state.notRunning")
+            width: parent.width
+            text: root.stateWord + " · " + Model.modeLabel(root.mode)
             textFormat: Text.PlainText
             color: root.stateColor
             font.family: root.family
             font.pixelSize: Style.font.caption
             font.bold: true
-            font.letterSpacing: 1.2
+            font.letterSpacing: 0.8
           }
-        }
-
-        ToggleSwitch {
-          id: toggle
-          visible: root.installed
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          checked: root.pttOn
-          foreground: root.popupText
-          onToggled: root.togglePtt()
         }
       }
 
-      // ---- Not installed: install it, or copy the command ----
-      Column {
-        visible: root.notInstalled
+      PanelSeparator { foreground: root.popupText }
+
+      PanelSectionHeader {
+        text: "Shortcuts"
+        foreground: root.popupText
+        fontFamily: root.family
+      }
+
+      Button {
         width: parent.width
-        spacing: Style.space(8)
+        leftAlign: true
+        bordered: true
+        text: root.capturing === "key"
+          ? "Push to talk: press a key..."
+          : "Push to talk: " + (root.keyLabel !== "" ? root.keyLabel : "not set")
+        foreground: root.popupText
+        background: "transparent"
+        accent: root.accent
+        fontFamily: root.family
+        fontSize: Style.font.bodySmall
+        onClicked: root.beginCapture("key")
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          width: parent.width - (clearToggle.visible ? clearToggle.width + parent.spacing : 0)
+          leftAlign: true
+          bordered: true
+          text: root.capturing === "toggle"
+            ? "Toggle key: press a key..."
+            : "Toggle key: " + (root.toggleLabel !== "" ? root.toggleLabel : "not set")
+          foreground: root.popupText
+          background: "transparent"
+          accent: root.accent
+          fontFamily: root.family
+          fontSize: Style.font.bodySmall
+          onClicked: root.beginCapture("toggle")
+        }
+
+        Button {
+          id: clearToggle
+          text: "Clear"
+          visible: root.toggleLabel !== ""
+          foreground: root.popupText
+          background: "transparent"
+          accent: root.accent
+          fontFamily: root.family
+          fontSize: Style.font.bodySmall
+          onClicked: {
+            root.captureMessage = ""
+            root.setSetting("toggleKey", "")
+          }
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: root.capturing !== ""
+        text: "Press a key or mouse button. Esc cancels."
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        color: root.popupDim
+        font.family: root.family
+        font.pixelSize: Style.font.caption
+      }
+
+      Text {
+        width: parent.width
+        visible: root.captureMessage !== ""
+        text: root.captureMessage
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        color: root.urgent
+        font.family: root.family
+        font.pixelSize: Style.font.caption
+      }
+
+      PanelSeparator { foreground: root.popupText }
+
+      PanelSectionHeader {
+        text: "Mode"
+        foreground: root.popupText
+        fontFamily: root.family
+      }
+
+      // ButtonGroup is the shipped kit's "pick one of N" row; the popup-menu
+      // row type belongs to the newer dev tree and is not in 4.5.0.
+      ButtonGroup {
+        width: parent.width
+        options: [
+          { value: "pushToTalk", label: "Talk" },
+          { value: "pushToMute", label: "Mute" },
+          { value: "toggle", label: "Toggle" }
+        ]
+        value: root.mode
+        foreground: root.popupText
+        background: "transparent"
+        accent: root.accent
+        fontFamily: root.family
+        fontSize: Style.font.bodySmall
+        onChanged: function(value) { root.setSetting("mode", value) }
+      }
+
+      PanelSectionHeader {
+        text: "Mute target"
+        foreground: root.popupText
+        fontFamily: root.family
+        topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
+      }
+
+      ButtonGroup {
+        width: parent.width
+        options: [
+          { value: "allInputs", label: "All inputs" },
+          { value: "defaultInput", label: "Default" }
+        ]
+        value: root.muteTarget
+        foreground: root.popupText
+        background: "transparent"
+        accent: root.accent
+        fontFamily: root.family
+        fontSize: Style.font.bodySmall
+        onChanged: function(value) { root.setSetting("muteTarget", value) }
+      }
+
+      PanelSectionHeader {
+        text: "Release delay"
+        foreground: root.popupText
+        fontFamily: root.family
+        topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
+      }
+
+      NumberField {
+        id: releaseField
+        label: "Milliseconds after release"
+        from: 0
+        to: Model.RELEASE_DELAY_MAX
+        stepSize: 50
+        value: root.releaseDelay
+        foreground: root.popupText
+        accent: root.accent
+        fontFamily: root.family
+        fontSize: Style.font.bodySmall
+        onModified: function(value) { root.setSetting("releaseDelayMs", value) }
+      }
+
+      PanelSeparator { foreground: root.popupText }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(1)
+        topPadding: Style.space(4)
 
         Text {
           width: parent.width
-          text: strings.t("popup.needsApp")
+          text: root.mode === "toggle"
+            ? (root.hasKey ? "Press " + root.keyLabel + " to toggle" : "No shortcut set")
+            : (root.hasKey
+              ? (root.mode === "pushToMute"
+                ? "Hold " + root.keyLabel + " to mute"
+                : "Hold " + root.keyLabel + " to talk")
+              : "No shortcut set")
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
           color: root.popupDim
           font.family: root.family
-          font.pixelSize: Style.font.body
+          font.pixelSize: Style.font.bodySmall
         }
 
-        // The command itself, selectable, on a subtle card.
-        Rectangle {
+        Text {
           width: parent.width
-          height: commandText.contentHeight + Style.space(16)
-          color: Qt.rgba(root.popupText.r, root.popupText.g, root.popupText.b, 0.06)
-
-          TextEdit {
-            id: commandText
-            anchors.fill: parent
-            anchors.margins: Style.space(8)
-            text: root.installCommand
-            textFormat: TextEdit.PlainText
-            readOnly: true
-            selectByMouse: true
-            wrapMode: TextEdit.WrapAnywhere
-            color: root.popupText
-            selectionColor: root.accent
-            selectedTextColor: root.popupText
-            font.family: "monospace"
-            font.pixelSize: Style.font.caption
-          }
+          visible: root.toggleLabel !== "" && root.mode !== "toggle"
+          text: "Toggle with " + root.toggleLabel
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.popupDim
+          font.family: root.family
+          font.pixelSize: Style.font.bodySmall
         }
 
-        PopupRow {
-          label: strings.t("popup.install")
-          onActivated: root.installInTerminal()
-        }
-
-        PopupRow {
-          label: root.copied ? strings.t("popup.copied") : strings.t("popup.copyCommand")
-          onActivated: root.copyCommand()
-        }
-      }
-
-      // ---- Installed: meter, shortcuts and actions ----
-      Column {
-        visible: root.installed
-        width: parent.width
-        spacing: Style.space(8)
-
-        // ---- Level meter: 16 segments, green -> yellow -> red ----
-        Row {
+        Text {
           width: parent.width
-          spacing: 2
-
-          Repeater {
-            model: 16
-
-            Rectangle {
-              required property int index
-              readonly property bool lit: root.connected && root.micState !== "muted"
-                && index < Math.round(root.level * 16)
-              width: Math.max(2, Math.floor((contentColumn.width - 15 * 2) / 16))
-              height: Style.space(4)
-              color: lit
-                ? root.meterColour(index / 15)
-                : Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
-            }
-          }
+          visible: root.pttUnavailable
+          text: "Shortcut unavailable: " + (root.pttProblem || "not registered")
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.urgent
+          font.family: root.family
+          font.pixelSize: Style.font.bodySmall
         }
 
-        PanelSeparator { foreground: root.popupText }
-
-        // ---- Shortcuts: one row per bind ----
-        Repeater {
-          model: root.binds
-
-          PopupRow {
-            required property var modelData
-            required property int index
-            label: index === 0
-              ? strings.t("popup.shortcut")
-              : strings.t("popup.shortcutIndexed").arg(index + 1)
-            value: modelData && modelData.shortcut ? String(modelData.shortcut) : ""
-            onActivated: root.openSection("shortcuts")
-          }
+        Text {
+          width: parent.width
+          visible: root.muteProblem !== ""
+          text: root.muteProblem
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.urgent
+          font.family: root.family
+          font.pixelSize: Style.font.bodySmall
         }
 
-        PopupRow {
-          label: strings.t("popup.microphones")
-          value: root.micsText(root.firstMics)
-          onActivated: root.openSection("microphones")
-        }
-
-        PopupRow {
-          label: strings.t("popup.releaseDelay")
-          value: strings.t("popup.releaseDelayValue").arg(Commons.I18n.formatNumber(root.releaseDelay))
-          onActivated: root.openSection("release-delay")
-        }
-
-        PopupRow {
-          label: strings.t("popup.soundCues")
-          value: strings.t(root.soundCues ? "common.on" : "common.off")
-          onActivated: root.openSection("sound-cues")
-        }
-
-        PanelSeparator { foreground: root.popupText }
-
-        PopupRow {
-          label: strings.t("popup.open")
-          onActivated: root.openHoldMic()
-        }
-
-        PopupRow {
-          label: strings.t("popup.quit")
-          onActivated: {
-            if (root.service) root.service.quit()
-            root.close()
-          }
+        Text {
+          width: parent.width
+          visible: root.mode !== "toggle"
+          text: root.muteTarget === "allInputs"
+            ? "Every input, including virtual sources, so a device picked by name cannot stay open."
+            : "Only the default input."
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.popupDim
+          font.family: root.family
+          font.pixelSize: Style.font.caption
         }
       }
     }
   }
 
-  // Guards a repeat click while the install terminal is open.
-  Timer {
-    id: installGuard
-    interval: 600000
-    repeat: false
-    onTriggered: root.installing = false
-  }
-
-  // How long "Copied" stays on the row.
-  Timer {
-    id: copiedTimer
-    interval: 2000
-    repeat: false
-    onTriggered: root.copied = false
-  }
-
-  // One label/value row. `value` empty means a plain action row.
-  component PopupRow: Item {
-    id: row
-
-    property string label: ""
-    property string value: ""
-    signal activated()
-
-    width: parent ? parent.width : 0
-    implicitHeight: Style.spacing.popupRowHeight
-
-    Rectangle {
-      anchors.fill: parent
-      color: Qt.rgba(root.popupText.r, root.popupText.g, root.popupText.b,
-        hover.containsMouse ? 0.08 : 0)
+  // While capturing, a click-through surface over the whole output turns the
+  // next mouse button into a shortcut. It takes no keyboard focus: the panel
+  // keeps it, so Esc still reaches the key catcher.
+  PanelWindow {
+    id: captureOverlay
+    visible: root.capturing !== ""
+    screen: popup.screen
+    anchors {
+      top: true
+      bottom: true
+      left: true
+      right: true
     }
-
-    Text {
-      anchors.left: parent.left
-      anchors.verticalCenter: parent.verticalCenter
-      text: row.label
-      textFormat: Text.PlainText
-      color: row.value === "" ? root.popupText : root.popupDim
-      font.family: root.family
-      font.pixelSize: Style.font.body
-    }
-
-    Text {
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      visible: row.value !== ""
-      text: row.value + "  >"
-      textFormat: Text.PlainText
-      color: root.popupDim
-      font.family: root.family
-      font.pixelSize: Style.font.body
-      elide: Text.ElideRight
-      width: Math.max(0, parent.width - 120)
-      horizontalAlignment: Text.AlignRight
-    }
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-holdmic-capture"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
     MouseArea {
-      id: hover
       anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: row.activated()
+      acceptedButtons: Qt.AllButtons
+      onPressed: function(mouse) { root.handleCaptureMouse(mouse.button) }
     }
   }
 }

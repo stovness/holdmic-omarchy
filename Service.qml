@@ -1,245 +1,821 @@
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
+import Quickshell.Services.Pipewire
+import qs.Commons
+import "HoldMicModel.js" as Model
 
-// Live HoldMic state, read from the app's ctl socket.
+// HoldMic as a plugin of its own: no background app, no binary, no install
+// step. The service owns the microphone and the Hyprland binds; the bar widget
+// is only a view of it.
 //
-// The app pushes one JSON line per change, so this keeps a long-running
-// `holdmic ctl watch` process and never polls. `--client omarchy` also tells
-// the app to hide its own tray icon while this widget is connected. The shell
-// creates one service instance per plugin at startup and shares it with the
-// lazily loaded bar widget through `bar.shell.serviceFor(...)`, so exactly one
-// watcher runs no matter how many bars or screens exist.
+// Binds are registered at runtime with `hyprctl eval`, the way Omarchy changes
+// its own Hyprland configuration while the session runs: Hyprland in Omarchy
+// 4.0 takes Lua (`hl.bind`, `hl.unbind`), and `hyprctl keyword` is gone. The
+// release half copies Omarchy's own hold binds (default/hypr/helpers.lua,
+// o.bind_hold) so letting go still fires when the modifier mask changed.
 //
-// The app may not be installed at all, and omarchy-shell's PATH does not
-// always include ~/.local/bin. A cheap one-shot probe looks for the binary
-// (command -v first, then ~/.local/bin) and only then is the watcher started,
-// so a missing app no longer fills the journal with failed starts.
+// Mute state and node ids come from Quickshell's PipeWire model; pactl names
+// the sources it cannot type (a virtual source has no PwNode.audio) and wpctl
+// changes every input in one shell. Every action goes through one queue, so a
+// release that arrives while a press is still applying cannot land before it.
 Item {
-  id: service
+  id: root
   visible: false
   width: 0
   height: 0
 
-  property bool pttOn: true
-  property bool live: false
-  // "live" | "muted" | "off"
-  property string micState: "muted"
-  property var binds: []
-  property int releaseDelay: 150
-  property bool soundCues: true
-  property bool connected: false
-  // False once the app cannot be found, as opposed to being installed but
-  // with the app not running.
-  property bool installed: true
-  // Absolute path the probe found. Empty until the app is there.
-  property string binaryPath: ""
-  // Path the last probe saw, collected from its stdout.
-  property string probePath: ""
-  // Whether the current watcher attempt reached the running state. A process
-  // that fails to start never sets it, which is how a vanished binary is told
-  // apart from an app that quit.
-  property bool attemptStarted: false
-  // Meter frame from the app: 0..1 across -54..-6 dBFS.
-  property real level: 0
-  // Another bar instance took over the watch; stay quiet until the shell
-  // reloads the plugin.
-  property bool superseded: false
-  // Restart backoff for the watcher.
-  property real startedAt: 0
-  property int quickExits: 0
-  // Set when the user asked the widget to install the app: look for the binary
-  // every two seconds for ten minutes, so the widget goes live on its own once
-  // the installer has started the systemd user unit. Outside that window the
-  // probe runs every ten seconds.
-  property bool installing: false
-  property real installRequestedAt: 0
-  readonly property int installPollInterval: 2000
-  readonly property int idlePollInterval: 10000
-  readonly property int installWindow: 600000
+  // Injected by omarchy-shell for a service plugin.
+  property var shell: null
+  property var manifest: null
 
-  function requestInstall() {
-    installing = true
-    installRequestedAt = Date.now()
-    quickExits = 0
-    if (superseded) return
-    if (watcher.running) return
-    restartTimer.stop()
-    if (binaryPath !== "") {
-      startWatch()
+  // ---- settings -----------------------------------------------------------
+
+  // The widget's inline shell.json entry, wherever it sits on the bar.
+  readonly property var entry: root.findBarEntry()
+  readonly property var config: Model.normalize(root.entry)
+  readonly property string mode: config.mode
+  readonly property string muteTarget: config.muteTarget
+  readonly property bool consumeKey: config.consumeKey
+  readonly property int releaseDelayMs: config.releaseDelayMs
+  readonly property string keyLabel: Model.keyLabel(config.chord)
+  readonly property string toggleLabel: Model.keyLabel(config.toggleChord)
+  readonly property bool hasKey: config.hasKey
+
+  function findBarEntry() {
+    var bar = root.shell && root.shell.barConfig ? root.shell.barConfig : null
+    var layout = bar && bar.layout ? bar.layout : null
+    if (!layout) return ({})
+    var sections = ["left", "centerBegin", "center", "centerEnd", "tray", "right"]
+    for (var s = 0; s < sections.length; s++) {
+      var list = layout[sections[s]]
+      if (!list || !list.length) continue
+      for (var i = 0; i < list.length; i++) {
+        var entry = list[i]
+        if (entry && String(entry.id || "") === Model.PLUGIN_ID) return entry
+      }
+    }
+    return ({})
+  }
+
+  // ---- state --------------------------------------------------------------
+
+  property bool held: false
+  // False when the key could not be registered, so the widget can say why.
+  property bool bindsOk: true
+  property string bindError: ""
+  property string lastError: ""
+  // The chords currently registered, so a settings change can unbind them.
+  property string boundChord: ""
+  property string boundToggleChord: ""
+  // Node ids muted by a push-to-mute press, to restore only those on release.
+  property var mutedByUs: []
+  // The ids the last action changed, so teardown can mute without listing
+  // every input again.
+  property var lastInputIds: []
+  // A release delay is running: true when it will mute, false when it will
+  // restore (push-to-mute).
+  property bool releaseMuted: true
+
+  // The shell's own view of the default input. A virtual source is untyped in
+  // Quickshell, so its mute goes through wpctl (UntypedInput), exactly as the
+  // built-in Microphone widget does.
+  readonly property var defaultSource: Pipewire.defaultAudioSource
+  readonly property bool viaWpctl: UntypedInput.active
+  readonly property bool defaultMuted: viaWpctl
+    ? (!UntypedInput.known || UntypedInput.muted)
+    : (root.defaultSource && root.defaultSource.audio ? root.defaultSource.audio.muted : true)
+  // "muted", "live" or "held"; the widget shows held as live.
+  readonly property string micState: root.held ? "held" : (root.defaultMuted ? "muted" : "live")
+
+  // Every device node, tracked so its audio properties are readable from here.
+  // Streams are not inputs and sinks are not inputs.
+  readonly property var deviceNodes: {
+    var nodes = Pipewire.nodes ? Pipewire.nodes.values : []
+    var out = []
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i]
+      if (!node || node.isStream || node.isSink) continue
+      out.push(node)
+    }
+    return out
+  }
+
+  function nodeFor(name) {
+    var wanted = String(name || "")
+    if (wanted === "") return null
+    for (var i = 0; i < root.deviceNodes.length; i++) {
+      var node = root.deviceNodes[i]
+      if (node && String(node.name || "") === wanted) return node
+    }
+    return null
+  }
+
+  PwObjectTracker { objects: root.deviceNodes }
+
+  // ---- bind registration --------------------------------------------------
+
+  // Settings are only known once the host hands over its bar config. Until
+  // then the defaults are a guess, so nothing touches the microphone.
+  property bool settingsReady: false
+
+  Component.onCompleted: {
+    if (root.shell) {
+      root.settingsReady = true
+      root.enforceIdle()
+    }
+    root.requestBinds(0)
+  }
+
+  onShellChanged: {
+    if (!root.shell) return
+    root.settingsReady = true
+    root.requestBinds(0)
+    root.enforceIdle()
+  }
+
+  // One registration cycle at a time. A trigger only sets bindWanted; a cycle
+  // that is already running notices it when it ends and starts exactly one
+  // more. bindDebounce folds a burst of triggers (a config reload and the
+  // shell.json reload that follows it) into one cycle, and a cycle waits for
+  // Hyprland to settle before reading the bind list back.
+  property bool bindWanted: false
+  property bool bindRunning: false
+  // Set while the card is capturing a shortcut: the old binds are removed so
+  // the key being pressed cannot trigger push-to-talk, and no cycle rebinds
+  // until the capture ends.
+  property bool bindPaused: false
+  property int bindAttempts: 0
+  property int verifyAttempts: 0
+  property int bindFailures: 0
+  property string lastLoggedChord: ""
+  property string lastLoggedMode: ""
+
+  function requestBinds(delay) {
+    root.bindWanted = true
+    if (root.bindPaused || root.bindRunning) return
+    bindDebounce.interval = delay === undefined ? 150 : delay
+    bindDebounce.restart()
+  }
+
+  function startBinds() {
+    bindDebounce.stop()
+    if (!root.settingsReady || root.bindRunning || root.bindPaused) return
+    root.bindWanted = false
+    root.bindRunning = true
+    root.bindAttempts = 0
+    root.verifyAttempts = 0
+    root.runBindAttempt()
+  }
+
+  function runBindAttempt() {
+    if (root.bindPaused) {
+      root.finishBindCycle()
       return
     }
-    startProbing()
-  }
-
-  function installingFast() {
-    return installing && Date.now() - installRequestedAt < installWindow
-  }
-
-  // One short-lived check: command -v first, the per-user install directory
-  // second, since omarchy-shell's PATH is not the login shell's.
-  function startProbing() {
-    if (superseded || probe.running) return
-    probePath = ""
-    probe.running = true
-  }
-
-  function probeInterval() {
-    return installingFast() ? installPollInterval : idlePollInterval
-  }
-
-  function startWatch() {
-    if (superseded || watcher.running || binaryPath === "") return
-    attemptStarted = false
-    startedAt = Date.now()
-    watcher.running = true
-  }
-
-  function ingest(line) {
-    const text = String(line || "").trim()
-    if (text === "" || text.charAt(0) !== "{") return
-    let next
-    try { next = JSON.parse(text) } catch (e) { return }
-    if (!next || typeof next !== "object") return
-
-    // Meter frames arrive between status lines.
-    if (next.level !== undefined) {
-      level = Number(next.level) || 0
+    root.bindAttempts += 1
+    var script = Model.bindScript({
+      chord: root.config.chord,
+      oldChord: root.boundChord,
+      toggleChord: root.config.toggleChord,
+      oldToggleChord: root.boundToggleChord,
+      mode: root.mode,
+      consumeKey: root.consumeKey
+    })
+    root.boundChord = root.config.chord
+    root.boundToggleChord = root.config.toggleChord
+    if (!root.hasKey) {
+      // No key set: unbind the old chord and register nothing. The card is
+      // the way to set one, so this is a normal state, not an error.
+      if (script !== "") {
+        root.runEval(script, false)
+        return
+      }
+      root.bindCleared()
       return
     }
-
-    // The app keeps one watcher per client id and tells the older ones to go.
-    if (next.bye !== undefined) {
-      superseded = true
-      connected = false
-      watcher.running = false
+    if (script === "") {
+      root.bindCleared()
       return
     }
-
-    connected = true
-    quickExits = 0
-    installing = false
-    pttOn = next.enabled !== false
-    live = next.live === true
-    micState = !pttOn ? "off" : live ? "live" : "muted"
-    binds = Array.isArray(next.binds) ? next.binds : []
-    releaseDelay = Number(next.release_delay_ms || 0)
-    soundCues = next.sound_cues !== false
+    root.runEval(script, true)
   }
 
-  // The watcher exited on its own. If the app is still installed, retry with a
-  // gentle backoff so a restart is picked up without a shell restart.
-  function scheduleRestart(ran) {
-    if (superseded || restartTimer.running) return
-    quickExits = (!ran || Date.now() - startedAt < 1000) ? quickExits + 1 : 0
-    restartTimer.interval = Math.min(
-      15000,
-      1000 * Math.pow(2, Math.max(0, quickExits - 1))
-    )
-    restartTimer.start()
+  function runEval(script, verify) {
+    root.evalVerify = verify === true
+    root.evalMode = root.mode
+    root.evalChord = root.config.chord
+    root.evalToggleChord = root.config.toggleChord
+    root.evalOutput = ""
+    root.evalError = ""
+    evalProcess.command = ["hyprctl", "eval", script]
+    evalProcess.running = true
   }
 
-  // The binary may be gone: probe again on the current cadence instead of
-  // retrying a command that cannot start.
-  function binaryGone() {
-    connected = false
-    binaryPath = ""
-    installed = false
-    startProbing()
-  }
+  property bool evalVerify: false
+  property string evalMode: "pushToTalk"
+  property string evalChord: ""
+  property string evalToggleChord: ""
+  property string evalOutput: ""
+  property string evalError: ""
 
-  function call(args) {
-    const bin = binaryPath !== "" ? binaryPath : "holdmic"
-    Quickshell.execDetached([bin, "ctl"].concat(args))
+  function firstLine(text) {
+    var line = String(text || "").replace(/^\s+|\s+$/g, "").split(/\r?\n/)[0]
+    return line || ""
   }
-
-  function toggle() { call(["toggle"]) }
-  function show(section) {
-    if (section) call(["show", "--section", String(section)])
-    else call(["show"])
-  }
-  function quit() { call(["quit"]) }
-
-  Component.onCompleted: service.startProbing()
 
   Process {
-    id: probe
-    command: ["sh", "-c",
-      "command -v holdmic 2>/dev/null || { test -x \"$HOME/.local/bin/holdmic\" && printf '%s\\n' \"$HOME/.local/bin/holdmic\"; }"]
+    id: evalProcess
+    command: ["hyprctl", "eval", ""]
     running: false
-
-    stdout: SplitParser {
-      onRead: function(line) {
-        const text = String(line || "").trim()
-        if (text !== "") service.probePath = text
-      }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.evalOutput = text
     }
-
-    onExited: {
-      const found = service.probePath
-      if (found !== "") {
-        service.binaryPath = found
-        service.installed = true
-        service.startWatch()
-        return
-      }
-      service.binaryPath = ""
-      service.installed = false
-      service.connected = false
-      probeTimer.interval = service.probeInterval()
-      probeTimer.restart()
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.evalError = text
     }
-  }
-
-  Process {
-    id: watcher
-    command: [service.binaryPath, "ctl", "watch", "--client", "omarchy"]
-    running: false
-
-    stdout: SplitParser {
-      onRead: function(line) { service.ingest(line) }
-    }
-
-    onRunningChanged: {
-      if (watcher.running) {
-        service.attemptStarted = true
-        service.installed = true
-        service.startedAt = Date.now()
-        return
-      }
-      service.connected = false
-      const ran = service.attemptStarted
-      service.attemptStarted = false
-      if (!ran) {
-        service.binaryGone()
-        return
-      }
-      service.scheduleRestart(ran)
-    }
-
-    // HoldMic restarting closes the socket, which ends the watcher. A normal
-    // exit means the binary ran, so it is installed even if the app is down.
-    // Exit code 3 means another watcher took over: stay stopped. A binary that
-    // is gone never reaches the running state, so onRunningChanged handles it.
     onExited: function(exitCode) {
-      if (service.attemptStarted) service.installed = true
-      if (exitCode === 3) service.superseded = true
-      if (service.superseded) service.connected = false
+      if (exitCode !== 0) {
+        root.bindFailed(root.firstLine(root.evalError) || root.firstLine(root.evalOutput)
+          || ("hyprctl exited " + exitCode))
+        return
+      }
+      if (!root.evalVerify) {
+        root.bindCleared()
+        return
+      }
+      if (root.bindPaused) {
+        root.finishBindCycle()
+        return
+      }
+      // Exit 0 is not proof: ask Hyprland what it kept, once it has settled.
+      root.verifyAttempts = 0
+      verifyTimer.interval = 120
+      verifyTimer.restart()
     }
   }
 
-  // Slow, cheap look for the app while it is missing.
-  Timer {
-    id: probeTimer
-    interval: 10000
-    repeat: false
-    onTriggered: service.startProbing()
+  // hyprctl binds -j lists every live bind. The description is checked first
+  // and the IPC argument second, since older builds may not carry the
+  // description through. The read waits for both the collected text and the
+  // exit code, whichever arrives last.
+  function readBinds() {
+    if (!root.bindRunning || bindsProcess.running) return
+    root.verifyAttempts += 1
+    root.bindsOutput = ""
+    root.bindsChecked = false
+    root.bindsStreamDone = false
+    root.bindsExitCode = -2
+    bindsProcess.running = true
+  }
+
+  property string bindsOutput: ""
+  property bool bindsChecked: false
+  property bool bindsStreamDone: false
+  property int bindsExitCode: -2
+
+  function bindPresent() {
+    var wanted = root.evalMode === "toggle" ? "HoldMic mute toggle" : "HoldMic push-to-talk (press)"
+    var ipc = root.evalMode === "toggle" ? Model.PLUGIN_ID + " toggleMute" : Model.PLUGIN_ID + " pttDown"
+    var text = String(root.bindsOutput || "")
+    return text.indexOf(wanted) !== -1 || text.indexOf(ipc) !== -1
+  }
+
+  function finishBindsCheck() {
+    if (root.bindsChecked || !root.bindsStreamDone || root.bindsExitCode === -2) return
+    root.bindsChecked = true
+    if (root.bindPaused) {
+      root.finishBindCycle()
+      return
+    }
+    if (root.bindsExitCode === 0 && root.bindPresent()) {
+      root.bindSucceeded()
+      return
+    }
+    // A trigger arrived while this cycle was running: the reload it came from
+    // may have wiped the bind, and the queued cycle will put it back. Ending
+    // quietly keeps a transient miss from flashing an error or the badge.
+    if (root.bindWanted) {
+      root.finishBindCycle()
+      return
+    }
+    if (root.verifyAttempts < 3) {
+      verifyTimer.interval = 160
+      verifyTimer.restart()
+      return
+    }
+    if (root.bindAttempts < 2) {
+      // The bind table may have been rebuilt after our eval. Register once
+      // more before calling it a failure.
+      root.runBindAttempt()
+      return
+    }
+    root.bindFailed("Hyprland did not keep the shortcut")
+  }
+
+  Process {
+    id: bindsProcess
+    command: ["hyprctl", "-j", "binds"]
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.bindsOutput = text
+        root.bindsStreamDone = true
+        root.finishBindsCheck()
+      }
+    }
+    onExited: function(exitCode) {
+      root.bindsExitCode = exitCode
+      root.finishBindsCheck()
+    }
+  }
+
+  function bindSucceeded() {
+    if (root.bindPaused) {
+      root.finishBindCycle()
+      return
+    }
+    // Superseded by a different chord or mode: let the queued cycle log that
+    // one instead of this stale registration.
+    if (root.bindWanted
+        && (root.config.chord !== root.evalChord || root.mode !== root.evalMode)) {
+      root.finishBindCycle()
+      return
+    }
+    root.bindsOk = true
+    root.bindError = ""
+    root.bindFailures = 0
+    if (root.lastLoggedChord !== root.evalChord || root.lastLoggedMode !== root.evalMode) {
+      console.info("HoldMic: shortcut registered: " + root.evalChord)
+      root.lastLoggedChord = root.evalChord
+      root.lastLoggedMode = root.evalMode
+    }
+    root.finishBindCycle()
+  }
+
+  function bindCleared() {
+    if (root.bindPaused) {
+      root.finishBindCycle()
+      return
+    }
+    root.bindsOk = true
+    root.bindError = ""
+    root.bindFailures = 0
+    root.lastLoggedChord = ""
+    root.lastLoggedMode = ""
+    root.finishBindCycle()
+  }
+
+  function bindFailed(message) {
+    if (root.bindPaused) {
+      root.finishBindCycle()
+      return
+    }
+    // Superseded: the queued cycle gets its own chance, without an error.
+    if (root.bindWanted) {
+      root.finishBindCycle()
+      return
+    }
+    root.bindsOk = false
+    root.bindError = message
+    root.lastLoggedChord = ""
+    root.lastLoggedMode = ""
+    console.warn("HoldMic: could not register the shortcut: " + message)
+    root.bindFailures += 1
+    if (root.bindFailures <= 3) bindRetry.restart()
+    root.finishBindCycle()
+  }
+
+  function finishBindCycle() {
+    verifyTimer.stop()
+    root.bindRunning = false
+    if (root.bindPaused) {
+      // A bind that landed while the capture was starting must not survive it.
+      root.bindWanted = false
+      var pausedScript = Model.unbindScript([
+        root.boundChord, root.boundToggleChord, root.evalChord, root.evalToggleChord
+      ])
+      if (pausedScript !== "") Quickshell.execDetached(["hyprctl", "eval", pausedScript])
+      root.boundChord = ""
+      root.boundToggleChord = ""
+      return
+    }
+    if (root.bindWanted) {
+      bindDebounce.interval = 150
+      bindDebounce.restart()
+    }
+  }
+
+  // Called by the widget when the card starts capturing a shortcut, and when
+  // it saves or cancels. The current binds are removed so the captured key
+  // cannot fire them.
+  function pauseBinds() {
+    root.bindPaused = true
+    root.bindWanted = false
+    bindDebounce.stop()
+    verifyTimer.stop()
+    var script = Model.unbindScript([
+      root.boundChord, root.boundToggleChord, root.config.chord, root.config.toggleChord
+    ])
+    if (script !== "") Quickshell.execDetached(["hyprctl", "eval", script])
+    root.boundChord = ""
+    root.boundToggleChord = ""
+  }
+
+  function resumeBinds() {
+    root.bindPaused = false
+    root.requestBinds(200)
   }
 
   Timer {
-    id: restartTimer
+    id: bindDebounce
+    interval: 150
+    repeat: false
+    onTriggered: root.startBinds()
+  }
+
+  Timer {
+    id: verifyTimer
+    interval: 120
+    repeat: false
+    onTriggered: root.readBinds()
+  }
+
+  Timer {
+    id: bindRetry
     interval: 1000
     repeat: false
-    onTriggered: service.startWatch()
+    onTriggered: root.requestBinds(0)
+  }
+
+  // A config reload rebuilds every bind from the files, so ours are gone.
+  // Wait for it to settle before registering again.
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      if (!event || event.name !== "configreloaded") return
+      root.held = false
+      root.boundChord = ""
+      root.boundToggleChord = ""
+      root.requestBinds(250)
+      root.enforceIdle()
+    }
+  }
+
+  // Settings changed in shell.json (the card, or `omarchy bar set`). A chord
+  // that disappears mid-hold would never see its release, so let go first.
+  onConfigChanged: {
+    if (root.held) {
+      root.held = false
+      // The chord can change under a held key, so its release will never
+      // arrive. Leave push-to-talk muted rather than open.
+      if (root.mode === "pushToMute") root.requestRestore()
+      else root.requestMute(false)
+    }
+    root.requestBinds(150)
+    root.enforceIdle()
+  }
+
+  // A device appeared or went while we are idle: in push-to-talk mode a new
+  // input must not be left open. A mute change on its own is not a trigger, so
+  // an explicit click to unmute or the volume keys are not fought.
+  property bool nodeRefreshQueued: false
+  onDeviceNodesChanged: root.scheduleIdleCheck()
+
+  function scheduleIdleCheck() {
+    if (root.nodeRefreshQueued) return
+    root.nodeRefreshQueued = true
+    idleCheckTimer.restart()
+  }
+
+  Timer {
+    id: idleCheckTimer
+    interval: 200
+    repeat: false
+    onTriggered: {
+      root.nodeRefreshQueued = false
+      root.enforceIdle()
+    }
+  }
+
+  function enforceIdle() {
+    if (!root.settingsReady) return
+    if (root.mode !== "pushToTalk" || root.held) return
+    // The release delay owns the mute until it fires.
+    if (releaseTimer.running) return
+    if (!root.defaultMuted) root.requestMute(false)
+  }
+
+  // ---- mute actions -------------------------------------------------------
+  //
+  // One queue. Each action lists the inputs once, changes them in one shell,
+  // and only then runs the next: a release that arrives while a press is still
+  // applying lands after it, never before.
+
+  property var actionQueue: []
+  property bool busy: false
+  property var listCallback: null
+
+  function requestMute(record) {
+    root.enqueue({ kind: "mute", record: record === true })
+  }
+
+  function requestUnmute() {
+    root.enqueue({ kind: "unmute" })
+  }
+
+  // Push-to-talk held: open every input, not just the ones this plugin muted.
+  function requestOpen() {
+    root.enqueue({ kind: "open" })
+  }
+
+  function requestRestore() {
+    root.enqueue({ kind: "restore" })
+  }
+
+  function enqueue(action) {
+    root.actionQueue.push(action)
+    root.runQueue()
+  }
+
+  function runQueue() {
+    if (root.busy || root.actionQueue.length === 0) return
+    var action = root.actionQueue.shift()
+    root.busy = true
+    if (action.kind === "restore") {
+      var tracked = root.mutedByUs.slice()
+      root.mutedByUs = []
+      root.setMute(tracked, false)
+      return
+    }
+    if (root.muteTarget === "defaultInput") {
+      root.applyDefaultInput(action)
+      return
+    }
+    root.listSources(function(sources) {
+      root.applyAllInputs(sources, action)
+    })
+  }
+
+  function finishAction() {
+    root.busy = false
+    root.runQueue()
+  }
+
+  function applyDefaultInput(action) {
+    var source = root.defaultSource
+    if (!source || !(source.id > 0)) {
+      root.finishAction()
+      return
+    }
+    if (action.kind === "mute" && action.record && !root.defaultMuted) root.remember([source.id])
+    root.lastInputIds = [source.id]
+    root.setMute([source.id], action.kind === "mute")
+  }
+
+  // [{ id, muted }] for every non-monitor input. pactl names them (including
+  // virtual sources Quickshell cannot type); the PipeWire model supplies the
+  // node id wpctl needs. A source without a node is dropped rather than
+  // guessed at.
+  function inputEntries(sources) {
+    var entries = []
+    var seen = []
+    var list = Array.isArray(sources) ? sources : []
+    for (var i = 0; i < list.length; i++) {
+      var source = list[i]
+      if (!source || source.monitor || !source.name) continue
+      var node = root.nodeFor(source.name)
+      if (!node || !(node.id > 0) || seen.indexOf(node.id) !== -1) continue
+      seen.push(node.id)
+      entries.push({
+        id: node.id,
+        muted: node.audio ? node.audio.muted === true : source.muted === true
+      })
+    }
+    if (entries.length === 0) {
+      // pactl is missing or the model has not caught up: every typed input
+      // still gets changed, which is the part that matters.
+      for (var n = 0; n < root.deviceNodes.length; n++) {
+        var typed = root.deviceNodes[n]
+        if (!typed || !typed.audio || !(typed.id > 0) || seen.indexOf(typed.id) !== -1) continue
+        seen.push(typed.id)
+        entries.push({ id: typed.id, muted: typed.audio.muted === true })
+      }
+    }
+    var current = root.defaultSource
+    if (current && current.id > 0 && seen.indexOf(current.id) === -1)
+      entries.push({ id: current.id, muted: root.defaultMuted })
+    return entries
+  }
+
+  function applyAllInputs(sources, action) {
+    var entries = root.inputEntries(sources)
+    var ids = []
+    var unmuted = []
+    for (var i = 0; i < entries.length; i++) {
+      ids.push(entries[i].id)
+      if (!entries[i].muted) unmuted.push(entries[i].id)
+    }
+    root.lastInputIds = ids.slice()
+    if (action.kind === "mute" && action.record) root.remember(unmuted)
+    var change = ids
+    if (action.kind === "unmute") {
+      // An explicit unmute restores what this plugin muted. Only when it has
+      // nothing recorded (push-to-talk idle, or a fresh service) does it open
+      // every input, which is what the click asked for.
+      if (root.mutedByUs.length > 0) change = root.mutedByUs.slice()
+      root.mutedByUs = []
+    } else if (action.kind === "open") {
+      root.mutedByUs = []
+    }
+    root.setMute(change, action.kind === "mute")
+  }
+
+  function remember(ids) {
+    var next = root.mutedByUs.slice()
+    for (var i = 0; i < ids.length; i++)
+      if (next.indexOf(ids[i]) === -1) next.push(ids[i])
+    root.mutedByUs = next
+  }
+
+  function setMute(ids, muted) {
+    var script = Model.muteScript(ids, muted)
+    if (script === "") {
+      root.finishAction()
+      return
+    }
+    setterOutput = ""
+    setterProcess.command = ["sh", "-c", script]
+    setterProcess.running = true
+  }
+
+  property string setterOutput: ""
+
+  Process {
+    id: setterProcess
+    command: ["sh", "-c", ""]
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.setterOutput = text
+    }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.lastError = "wpctl could not change the microphone"
+        console.warn("HoldMic: " + root.lastError + ": "
+          + String(root.setterOutput || "").replace(/\s+/g, " "))
+        // Push-to-talk must not stay open because a command failed. Retry a
+        // few times, then leave the last error visible instead of looping.
+        if (root.mode === "pushToTalk" && !root.held && root.retryCount < 5) {
+          root.retryCount += 1
+          retryTimer.restart()
+        }
+      } else {
+        root.lastError = ""
+        root.retryCount = 0
+        retryTimer.stop()
+      }
+      root.finishAction()
+    }
+  }
+
+  property int retryCount: 0
+
+  Timer {
+    id: retryTimer
+    interval: 1200
+    repeat: false
+    onTriggered: if (root.mode === "pushToTalk" && !root.held) root.requestMute(false)
+  }
+
+  // One release timer. pttDown stops it, so a re-press during the delay never
+  // lets it fire. Toggle mode never starts it.
+  Timer {
+    id: releaseTimer
+    repeat: false
+    onTriggered: {
+      if (root.releaseMuted) root.requestMute(false)
+      else root.requestRestore()
+    }
+  }
+
+  // pactl names every input, including a virtual source Quickshell leaves
+  // untyped. Missing or broken pactl falls back to the typed nodes above.
+  function listSources(callback) {
+    if (pactlProcess.running) {
+      callback([])
+      return
+    }
+    root.listCallback = callback
+    root.pactlSources = []
+    pactlProcess.running = true
+  }
+
+  // Parse where the text is complete. onExited only carries the exit code, so
+  // whichever arrives first cannot leave the other empty.
+  property var pactlSources: []
+
+  Process {
+    id: pactlProcess
+    command: ["pactl", "list", "sources"]
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.pactlSources = Model.parsePactlSources(text)
+    }
+    onExited: function(exitCode) {
+      var sources = exitCode === 0 ? root.pactlSources : []
+      root.pactlSources = []
+      var callback = root.listCallback
+      root.listCallback = null
+      if (callback) callback(sources)
+    }
+  }
+
+  // ---- IPC ----------------------------------------------------------------
+  //
+  // ShellIpc rather than a bare IpcHandler: the shell answers it on its own
+  // socket, so a bind costs one socat round trip (omarchy-shell's direct path)
+  // instead of starting a `qs ipc` client per press.
+
+  function pttDown(_arg) {
+    // A new press during the delay keeps the microphone as it is, so quick
+    // presses cannot blip it shut between them.
+    releaseTimer.stop()
+    if (root.mode === "toggle") return root.toggleMute(_arg)
+    if (root.held) return "ok"
+    root.held = true
+    if (root.mode === "pushToMute") root.requestMute(true)
+    else root.requestOpen()
+    return "ok"
+  }
+
+  function startRelease(muted, delay) {
+    releaseTimer.stop()
+    root.releaseMuted = muted
+    releaseTimer.interval = delay
+    releaseTimer.start()
+  }
+
+  function pttUp(_arg) {
+    if (!root.held) return ""
+    root.held = false
+    var plan = Model.releasePlan(root.mode, root.releaseDelayMs)
+    if (plan.action === "none") return ""
+    if (plan.delay > 0) {
+      root.startRelease(plan.action === "mute", plan.delay)
+    } else if (plan.action === "mute") {
+      root.requestMute(false)
+    } else {
+      root.requestRestore()
+    }
+    return "ok"
+  }
+
+  function toggleMute(_arg) {
+    if (root.defaultMuted) root.requestUnmute()
+    else root.requestMute(true)
+    return "ok"
+  }
+
+  ShellIpc {
+    target: Model.PLUGIN_ID
+    function pttDown(arg: string): string { return root.pttDown(arg) }
+    function pttUp(arg: string): string { return root.pttUp(arg) }
+    function toggleMute(arg: string): string { return root.toggleMute(arg) }
+  }
+
+  // ---- teardown -----------------------------------------------------------
+
+  Component.onDestruction: {
+    var pendingMute = releaseTimer.running && root.releaseMuted
+    releaseTimer.stop()
+    retryTimer.stop()
+    idleCheckTimer.stop()
+    bindRetry.stop()
+    if (root.boundChord !== "" || root.boundToggleChord !== "") {
+      var script = Model.unbindScript([root.boundChord, root.boundToggleChord])
+      if (script !== "") Quickshell.execDetached(["hyprctl", "eval", script])
+    }
+    if (root.mode === "pushToTalk" || pendingMute) {
+      // Teardown in push-to-talk mode (or during its pending release mute)
+      // mutes at once: the delay must not outlive the plugin.
+      var ids = root.lastInputIds.slice()
+      var current = root.defaultSource
+      if (current && current.id > 0 && ids.indexOf(current.id) === -1) ids.push(current.id)
+      var mute = Model.muteScript(ids, true)
+      if (mute !== "") Quickshell.execDetached(["sh", "-c", mute])
+    } else if (root.mutedByUs.length > 0) {
+      // Do not leave a push-to-mute press muting the microphone for good.
+      var restore = Model.muteScript(root.mutedByUs, false)
+      if (restore !== "") Quickshell.execDetached(["sh", "-c", restore])
+    }
+    root.mutedByUs = []
+    root.boundChord = ""
+    root.boundToggleChord = ""
   }
 }

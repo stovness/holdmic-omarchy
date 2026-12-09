@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "uk.stov.holdmic",
   "name": "HoldMic",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "author": "HoldMic",
-  "description": "Push-to-talk microphone state and controls in the Omarchy bar. Installs the HoldMic background app, which ships in this plugin.",
+  "description": "Push-to-talk and mute control for the microphone, in the Omarchy bar.",
   "license": "MIT",
   "kinds": [
     "service",
@@ -16,9 +16,27 @@
   },
   "barWidget": {
     "displayName": "HoldMic",
-    "description": "Microphone state, shortcuts and quick controls",
+    "description": "Microphone state with push-to-talk and a mute toggle",
     "category": "Audio",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "right",
+    "defaults": {
+      "key": "mouse:276",
+      "modifiers": "",
+      "mode": "pushToTalk",
+      "muteTarget": "allInputs",
+      "consumeKey": true,
+      "toggleKey": "",
+      "releaseDelayMs": 0
+    },
+    "schema": [
+      { "key": "key", "type": "string", "label": "Push-to-talk key" },
+      { "key": "modifiers", "type": "string", "label": "Modifiers" },
+      { "key": "mode", "type": "string", "label": "Mode" },
+      { "key": "muteTarget", "type": "string", "label": "Mute target" },
+      { "key": "consumeKey", "type": "boolean", "label": "Capture the key" },
+      { "key": "toggleKey", "type": "string", "label": "Toggle key" },
+      { "key": "releaseDelayMs", "type": "number", "label": "Release delay (ms)" }
+    ]
   }
 }
