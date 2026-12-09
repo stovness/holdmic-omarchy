@@ -587,10 +587,19 @@ Item {
       })
       return
     }
+    if (action.kind === "ids") {
+      // Re-check at execution, not just when the retry was scheduled.
+      if (action.muted
+          && (!root.mutedActionAllowed() || (action.mode && action.mode !== root.mode))) {
+        root.finishAction()
+        return
+      }
+      root.setMute(action.ids, action.muted, action.retry === true)
+      return
+    }
     if (action.kind === "restore") {
       var tracked = root.mutedByUs.slice()
       root.mutedByUs = []
-      root.markSourceStates(tracked, false)
       root.setMute(tracked, false)
       return
     }
@@ -606,6 +615,13 @@ Item {
   function finishAction() {
     root.busy = false
     root.runQueue()
+  }
+
+  // The last check before a mute is issued. A released key with a delay
+  // pending owns the mute, and push-to-talk is open while held; neither may
+  // be muted by an idle action that was queued earlier.
+  function mutedActionAllowed() {
+    return Model.muteAllowed(root.mode, root.held, releaseTimer.running)
   }
 
   function applyDefaultInput(action) {
@@ -625,7 +641,6 @@ Item {
       known[source.id] = String(source.name || "")
       root.entryNames = known
     }
-    root.markSourceStates([source.id], action.kind === "mute")
     root.setMute([source.id], action.kind === "mute")
   }
 
@@ -682,6 +697,12 @@ Item {
   // Idle in push-to-talk with allInputs: mute whichever target inputs are
   // live, including one that just appeared.
   function applyEnforce(sources) {
+    // The list is asynchronous: a press, a release or a mode change can land
+    // while it runs. Re-check before muting.
+    if (root.mode !== "pushToTalk" || !root.mutedActionAllowed()) {
+      root.finishAction()
+      return
+    }
     var entries = root.inputEntries(sources)
     root.lastInputIds = entries.map(function(entry) { return entry.id })
     var ids = Model.inputsToMute(entries, "allInputs", root.defaultRow())
@@ -689,23 +710,7 @@ Item {
       root.finishAction()
       return
     }
-    root.markSourceStates(ids, true)
     root.setMute(ids, true)
-  }
-
-  function markSourceStates(ids, muted) {
-    if (!ids || ids.length === 0) return
-    var names = root.entryNames || ({})
-    var next = ({})
-    var changed = false
-    for (var key in root.sourceStates) next[key] = root.sourceStates[key]
-    for (var i = 0; i < ids.length; i++) {
-      var name = names[ids[i]]
-      if (!name) continue
-      next[name] = muted === true
-      changed = true
-    }
-    if (changed) root.sourceStates = next
   }
 
   function applyAllInputs(sources, action) {
@@ -728,7 +733,6 @@ Item {
     } else if (action.kind === "open") {
       root.mutedByUs = []
     }
-    root.markSourceStates(change, action.kind === "mute")
     root.setMute(change, action.kind === "mute")
   }
 
@@ -739,18 +743,124 @@ Item {
     root.mutedByUs = next
   }
 
-  function setMute(ids, muted) {
+  function setMute(ids, muted, isRetry) {
+    // Every mute path converges here; drop one that is no longer allowed
+    // instead of muting a held or release-pending microphone.
+    if (muted === true && !root.mutedActionAllowed()) {
+      root.finishAction()
+      return
+    }
     var script = Model.muteScript(ids, muted)
     if (script === "") {
       root.finishAction()
       return
     }
-    setterOutput = ""
+    root.setterIds = Array.isArray(ids) ? ids.slice() : []
+    root.setterMuted = muted === true
+    root.setterRetry = isRetry === true
+    root.setterHandled = false
+    root.setterStreamDone = false
+    root.setterExited = false
+    root.setterExitCode = -1
+    root.setterOutput = ""
+    root.setterError = ""
     setterProcess.command = ["sh", "-c", script]
     setterProcess.running = true
+    setterTimeout.restart()
   }
 
+  property var setterIds: []
+  property bool setterMuted: true
+  property bool setterRetry: false
+  property bool setterHandled: true
+  property bool setterStreamDone: false
+  property bool setterExited: false
+  property int setterExitCode: -1
   property string setterOutput: ""
+  property string setterError: ""
+  property var retryIds: []
+  property bool retryMuted: true
+  property string retryMode: "pushToTalk"
+
+  // Only untyped sources are published here; a typed node's live audio.muted
+  // is the truth and must not be shadowed by a copy.
+  function untypedNames(ids) {
+    var names = ({})
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i]
+      var name = root.entryNames[id]
+      if (!name) continue
+      var node = root.nodeFor(name)
+      if (node && node.audio) continue
+      names[id] = name
+    }
+    return names
+  }
+
+  function finishSetterIfReady() {
+    if (root.setterHandled || !root.setterStreamDone || !root.setterExited) return
+    root.finishSetter()
+  }
+
+  function finishSetter() {
+    if (root.setterHandled) return
+    root.setterHandled = true
+    setterTimeout.stop()
+    var exitCode = root.setterExitCode
+    var ids = root.setterIds.slice()
+    var result = Model.parseMuteResults(root.setterOutput, ids)
+    var next = Model.applyMuteResults(root.sourceStates, root.untypedNames(ids),
+      ids, root.setterMuted, result)
+    if (next !== root.sourceStates) root.sourceStates = next
+    if (result.failed.length === 0) {
+      root.lastError = ""
+      root.finishAction()
+      return
+    }
+    root.lastError = "wpctl could not change the microphone"
+    var detail = String(root.setterError || root.setterOutput || "").replace(/\s+/g, " ").trim()
+    console.warn("HoldMic: " + root.lastError + " (failed ids " + result.failed.join(",") + ")"
+      + (exitCode !== 0 ? ", exit " + exitCode : "") + (detail ? ": " + detail : ""))
+    // Re-read the real states before finishing: an unconfirmed source must
+    // never be left published as muted.
+    root.listSources(function() {
+      root.finishAction()
+      if (!root.setterRetry && result.failed.length > 0) {
+        root.retryIds = result.failed.slice()
+        root.retryMuted = root.setterMuted
+        root.retryMode = root.mode
+        setterRetryTimer.restart()
+      }
+    })
+  }
+
+  Timer {
+    id: setterTimeout
+    interval: 4000
+    repeat: false
+    onTriggered: {
+      if (root.setterHandled) return
+      setterProcess.running = false
+      root.setterError = "wpctl timed out"
+      root.setterExited = true
+      root.setterExitCode = -1
+      root.setterStreamDone = true
+      root.finishSetter()
+    }
+  }
+
+  Timer {
+    id: setterRetryTimer
+    interval: 800
+    repeat: false
+    onTriggered: root.enqueue({
+      kind: "ids",
+      ids: root.retryIds,
+      muted: root.retryMuted,
+      mode: root.retryMode,
+      retry: true
+    })
+  }
 
   Process {
     id: setterProcess
@@ -758,35 +868,21 @@ Item {
     running: false
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.setterOutput = text
+      onStreamFinished: {
+        root.setterOutput = text
+        root.setterStreamDone = true
+        root.finishSetterIfReady()
+      }
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.setterError = text
     }
     onExited: function(exitCode) {
-      if (exitCode !== 0) {
-        root.lastError = "wpctl could not change the microphone"
-        console.warn("HoldMic: " + root.lastError + ": "
-          + String(root.setterOutput || "").replace(/\s+/g, " "))
-        // Push-to-talk must not stay open because a command failed. Retry a
-        // few times, then leave the last error visible instead of looping.
-        if (root.mode === "pushToTalk" && !root.held && root.retryCount < 5) {
-          root.retryCount += 1
-          retryTimer.restart()
-        }
-      } else {
-        root.lastError = ""
-        root.retryCount = 0
-        retryTimer.stop()
-      }
-      root.finishAction()
+      root.setterExitCode = exitCode
+      root.setterExited = true
+      root.finishSetterIfReady()
     }
-  }
-
-  property int retryCount: 0
-
-  Timer {
-    id: retryTimer
-    interval: 1200
-    repeat: false
-    onTriggered: if (root.mode === "pushToTalk" && !root.held) root.requestMute(false)
   }
 
   // One release timer. pttDown stops it, so a re-press during the delay never
@@ -901,7 +997,8 @@ Item {
   Component.onDestruction: {
     var pendingMute = releaseTimer.running && root.releaseMuted
     releaseTimer.stop()
-    retryTimer.stop()
+    setterTimeout.stop()
+    setterRetryTimer.stop()
     idleCheckTimer.stop()
     bindRetry.stop()
     if (root.boundChord !== "" || root.boundToggleChord !== "") {

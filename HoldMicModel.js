@@ -145,6 +145,16 @@ function merged(settings) {
   }
 }
 
+// Whether a mute may run now. Push-to-talk must not be muted while its key
+// is held, and no mute may run while a release delay is pending: the delay
+// owns the mute and runs it when it expires. Push-to-mute mutes while held by
+// design, and toggle mode has no hold.
+function muteAllowed(mode, held, releasePending) {
+  if (releasePending) return false
+  if (held && mode === "pushToTalk") return false
+  return true
+}
+
 // What a release does, and how long it waits. Toggle mode has no hold, so the
 // delay does not apply; push-to-talk mutes after it, push-to-mute restores.
 function releasePlan(mode, delayMs) {
@@ -499,8 +509,49 @@ function muteScript(ids, muted) {
     if (clean.indexOf(id) === -1) clean.push(id)
   }
   if (clean.length === 0) return ""
-  return "status=0; for id in " + clean.join(" ") + "; do wpctl set-mute \"$id\" "
-    + (muted ? "1" : "0") + " || status=1; done; exit $status"
+  // One wpctl exit per source, reported by id. A shell that exits 0 is not
+  // proof that every source changed; only the "ok <id>" line is.
+  return "status=0; for id in " + clean.join(" ") + "; do if wpctl set-mute \"$id\" "
+    + (muted ? "1" : "0") + "; then echo \"ok $id\"; else echo \"fail $id\"; status=1; fi; done; exit $status"
+}
+
+// Which requested ids wpctl confirmed. An id with no "ok <id>" line failed,
+// whatever the shell's overall exit code was.
+function parseMuteResults(text, ids) {
+  var wanted = Array.isArray(ids) ? ids : []
+  var ok = []
+  var lines = String(text || "").split(/\r?\n/)
+  for (var i = 0; i < lines.length; i++) {
+    var match = /^ok\s+([0-9]+)\s*$/.exec(lines[i])
+    if (!match) continue
+    var id = parseInt(match[1], 10)
+    if (wanted.indexOf(id) !== -1 && ok.indexOf(id) === -1) ok.push(id)
+  }
+  var failed = []
+  for (var j = 0; j < wanted.length; j++)
+    if (ok.indexOf(wanted[j]) === -1) failed.push(wanted[j])
+  return { ok: ok, failed: failed }
+}
+
+// Published state after a command: a confirmed ok id takes the intended
+// value, a failed id becomes null (unknown, which the widget counts as live).
+// Only ids in `names` are published; typed nodes are left to their live
+// audio.muted property.
+function applyMuteResults(states, names, ids, muted, result) {
+  var next = ({})
+  var changed = false
+  for (var key in states) next[key] = states[key]
+  var ok = result && Array.isArray(result.ok) ? result.ok : []
+  var list = Array.isArray(ids) ? ids : []
+  for (var i = 0; i < list.length; i++) {
+    var id = list[i]
+    var name = names ? names[id] : null
+    if (!name) continue
+    if (ok.indexOf(id) !== -1) next[name] = muted === true
+    else next[name] = null
+    changed = true
+  }
+  return changed ? next : states
 }
 
 function luaString(value) {
@@ -586,6 +637,7 @@ if (typeof module !== "undefined") {
     RELEASE_DELAY_MAX: RELEASE_DELAY_MAX,
     delayValue: delayValue,
     releasePlan: releasePlan,
+    muteAllowed: muteAllowed,
     targetRows: targetRows,
     inputsToMute: inputsToMute,
     targetMuted: targetMuted,
@@ -606,6 +658,8 @@ if (typeof module !== "undefined") {
     normalizeChord: normalizeChord,
     bindConflict: bindConflict,
     muteScript: muteScript,
+    parseMuteResults: parseMuteResults,
+    applyMuteResults: applyMuteResults,
     bindScript: bindScript,
     unbindScript: unbindScript,
     luaString: luaString

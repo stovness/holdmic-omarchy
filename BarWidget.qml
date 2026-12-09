@@ -82,6 +82,8 @@ BarWidget {
         muted = root.defaultKnown ? root.defaultMuted : false
         known = true
       } else if (Object.prototype.hasOwnProperty.call(states, name)) {
+        // null means a command failed and the state is unconfirmed: count it
+        // as live, never as muted.
         muted = states[name] === true
         known = true
       }
