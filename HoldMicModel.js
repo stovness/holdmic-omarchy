@@ -14,17 +14,14 @@ var PLUGIN_ID = "uk.stov.holdmic"
 // cheaper path (one socat round trip, no `qs ipc` client).
 var IPC_BASE = "omarchy-shell " + PLUGIN_ID
 
-var MODES = ["pushToTalk", "pushToMute", "toggle"]
 var MUTE_TARGETS = ["allInputs", "defaultInput"]
 
 // The manifest's barWidget.defaults mirror this object; the tests compare them.
 var DEFAULTS = {
   key: "mouse:276",
   modifiers: "",
-  mode: "pushToTalk",
   muteTarget: "allInputs",
   consumeKey: true,
-  toggleKey: "",
   releaseDelayMs: 0
 }
 
@@ -96,6 +93,16 @@ function chord(modifiersText, keyText) {
   return hasKey ? tokens.join(" + ") : ""
 }
 
+// NB-6/L-B: a toggle key from a build before push-to-talk-only. The old card
+// stored the whole chord in toggleKey (normalise also used chord("", toggleKey)),
+// so the shared modifiers must not be applied again.
+function legacyToggleChord(entry) {
+  if (!entry || typeof entry !== "object") return ""
+  var key = entry.toggleKey
+  if (typeof key !== "string" || key.replace(/\s+/g, "") === "") return ""
+  return chord("", key)
+}
+
 function delayValue(value, fallback) {
   var number = Number(value)
   if (!isFinite(number)) return fallback
@@ -109,23 +116,16 @@ function normalize(settings) {
   var source = settings && typeof settings === "object" ? settings : {}
   var key = stringValue(source.key, DEFAULTS.key)
   var modifiers = stringValue(source.modifiers, DEFAULTS.modifiers)
-  var toggleKey = stringValue(source.toggleKey, DEFAULTS.toggleKey)
-  var mode = stringValue(source.mode, DEFAULTS.mode)
   var muteTarget = stringValue(source.muteTarget, DEFAULTS.muteTarget)
-  if (MODES.indexOf(mode) === -1) mode = DEFAULTS.mode
   if (MUTE_TARGETS.indexOf(muteTarget) === -1) muteTarget = DEFAULTS.muteTarget
   var mainChord = chord(modifiers, key)
-  var secondChord = chord("", toggleKey)
   return {
     key: key,
     modifiers: modifiers,
-    mode: mode,
     muteTarget: muteTarget,
     consumeKey: boolValue(source.consumeKey, DEFAULTS.consumeKey),
-    toggleKey: toggleKey,
     releaseDelayMs: delayValue(source.releaseDelayMs, DEFAULTS.releaseDelayMs),
     chord: mainChord,
-    toggleChord: secondChord !== "" && secondChord !== mainChord ? secondChord : "",
     hasKey: mainChord !== ""
   }
 }
@@ -137,31 +137,90 @@ function merged(settings) {
   return {
     key: norm.key,
     modifiers: norm.modifiers,
-    mode: norm.mode,
     muteTarget: norm.muteTarget,
     consumeKey: norm.consumeKey,
-    toggleKey: norm.toggleKey,
     releaseDelayMs: norm.releaseDelayMs
   }
 }
 
-// Whether a mute may run now. Push-to-talk must not be muted while its key
-// is held, and no mute may run while a release delay is pending: the delay
-// owns the mute and runs it when it expires. Push-to-mute mutes while held by
-// design, and toggle mode has no hold.
-function muteAllowed(mode, held, releasePending) {
-  if (releasePending) return false
-  if (held && mode === "pushToTalk") return false
-  return true
+// The fields whose change is a real intent change. shell.barConfig is
+// re-emitted often with equivalent contents; this key is stable across those.
+function settingsKey(settings) {
+  var norm = normalize(settings)
+  return JSON.stringify({
+    chord: norm.chord,
+    muteTarget: norm.muteTarget,
+    consumeKey: norm.consumeKey,
+    releaseDelayMs: norm.releaseDelayMs
+  })
 }
 
-// What a release does, and how long it waits. Toggle mode has no hold, so the
-// delay does not apply; push-to-talk mutes after it, push-to-mute restores.
-function releasePlan(mode, delayMs) {
-  if (mode === "toggle") return { delay: 0, action: "none" }
-  var delay = delayValue(delayMs, 0)
-  if (mode === "pushToMute") return { delay: delay, action: "restore" }
-  return { delay: delay, action: "mute" }
+// A stale action may still run when it only restores push-to-talk's safe
+// state: muted while the key is not held and no release delay is pending.
+// This keeps a safe-state mute from being lost to a later, unrelated bump.
+function safeMuteAction(held, releasePending, kind, muted) {
+  if (held || releasePending) return false
+  if (kind === "mute" || kind === "enforce") return true
+  if (kind === "ids" && muted === true) return true
+  return false
+}
+
+// Whether a deferred action still belongs to the current intent. The
+// generation is bumped on every press, release, settings change and
+// teardown, so an async follow-up can tell it has been superseded.
+function intentValid(generation, currentGeneration, destroyed) {
+  if (destroyed) return false
+  return Number(generation) === Number(currentGeneration)
+}
+
+// Whether a mute may run now. Push-to-talk must not be muted while its key
+// is held, and no mute may run while a release delay is pending: the delay
+// owns the mute and runs it when it expires.
+function muteAllowed(held, releasePending) {
+  return !held && !releasePending
+}
+
+// An unmute is only ever valid while the push-to-talk key is held. A release,
+// a settings change or a capture must be able to invalidate it.
+function unmuteAllowed(held) {
+  return held === true
+}
+
+// A failed setter retry: an unmute may only reopen while the key is still
+// held, independent of the generation check. A mute retry still runs when the
+// idle mute path is allowed.
+function retryAllowed(held, releasePending, muted) {
+  if (muted === false) return unmuteAllowed(held)
+  return muteAllowed(held, releasePending)
+}
+
+// The idle state is strict: whenever the key is not held, no release delay is
+// pending, and any target input is live, it must be muted again.
+function idleMuteNeeded(held, releasePending, targetMuted) {
+  return !held && !releasePending && !targetMuted
+}
+
+// L1: a release that reaches the shell before its press. If the down follows
+// within 500 ms the tap is already over, so it must not open the mic.
+function finishedTap(upAt, now) {
+  var up = Number(upAt), t = Number(now)
+  if (!isFinite(up) || !isFinite(t) || up <= 0 || t < up) return false
+  return t - up < 500
+}
+
+// A source that keeps being unmuted from outside is re-muted with growing
+// backoff: none for the first attempts, then 2 s doubling to 30 s. The widget
+// keeps showing live, so it never lies about the state.
+function remuteBackoffMs(count) {
+  var value = Number(count)
+  if (!isFinite(value) || value < 5) return 0
+  var step = Math.min(4, Math.floor(value) - 5)
+  return Math.min(30000, 2000 * Math.pow(2, step))
+}
+
+function remuteShouldWarn(count) {
+  var value = Number(count)
+  return isFinite(value) && value === 5
 }
 
 function tokenLabel(token) {
@@ -190,19 +249,13 @@ function keyLabel(chordText) {
   return out.join(" + ")
 }
 
-function modeLabel(mode) {
-  if (mode === "pushToMute") return "Push to mute"
-  if (mode === "toggle") return "Toggle"
-  return "Push to talk"
-}
-
 function targetLabel(target) {
   return target === "defaultInput" ? "Default input" : "All inputs"
 }
 
 // pactl list sources: one block per source, "Source #<index>" then indented
 // fields. A monitor source has a "Monitor of Sink:" other than n/a, or a name
-// ending in .monitor; it is skipped by sourceIds().
+// ending in .monitor; it is skipped here.
 function parsePactlSources(text) {
   var out = []
   var lines = String(text || "").split(/\r?\n/)
@@ -226,16 +279,6 @@ function parsePactlSources(text) {
   if (current) out.push(current)
   for (var j = 0; j < out.length; j++)
     if (/\.monitor$/i.test(out[j].name)) out[j].monitor = true
-  return out
-}
-
-function sourceIds(sources) {
-  var out = []
-  for (var i = 0; i < sources.length; i++) {
-    var source = sources[i]
-    if (!source || source.monitor) continue
-    out.push(source.index)
-  }
   return out
 }
 
@@ -412,6 +455,34 @@ function bindConflict(bindsText, chordText) {
   return null
 }
 
+// L-B: whether hyprctl -j binds shows a bind on this chord that HoldMic left
+// behind. A user bind on the same chord must not be removed by the legacy
+// toggle-key cleanup.
+function bindHasHoldMic(text, chordText) {
+  var list = null
+  try {
+    list = JSON.parse(String(text || ""))
+  } catch (e) {
+    return false
+  }
+  if (!Array.isArray(list)) return false
+  var target = normalizeChord(chordText)
+  if (target === "") return false
+  for (var i = 0; i < list.length; i++) {
+    var bind = list[i]
+    if (!bind || typeof bind !== "object") continue
+    var key = String(bind.key || "")
+    if (bind.mouse === true && /^[0-9]+$/.test(key)) key = "mouse:" + key
+    if (key === "") continue
+    var existing = modmaskNames(bind.modmask).concat([key]).join(" + ")
+    if (normalizeChord(existing) !== target) continue
+    var description = String(bind.description || "")
+    var arg = String(bind.arg || "")
+    if (description.indexOf("HoldMic") === 0 || arg.indexOf(PLUGIN_ID) !== -1) return true
+  }
+  return false
+}
+
 // ---- idle target state ----------------------------------------------------
 //
 // The icon and idle enforcement work on the chosen target set, not only the
@@ -486,6 +557,62 @@ function targetMuted(inputs, target, defaultInput) {
   return true
 }
 
+// L2: the live target ids as a stable string. A key change fires even while
+// the overall target stays live, which the targetMuted boolean cannot.
+function liveIdsKey(rows) {
+  var list = Array.isArray(rows) ? rows : []
+  var ids = []
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i]
+    if (!row || row.muted === true || row.id === undefined || row.id === null) continue
+    var id = Number(row.id)
+    if (!isFinite(id)) continue
+    var text = String(id)
+    if (ids.indexOf(text) === -1) ids.push(text)
+  }
+  ids.sort()
+  return ids.join(",")
+}
+
+// NB-4: a backoff hold is per input name. An id whose hold has not expired is
+// skipped, so a hotplugged mic is muted while another one is fighting.
+function mutableByHold(ids, names, holds, now) {
+  var list = Array.isArray(ids) ? ids : []
+  var t = Number(now)
+  if (!isFinite(t)) t = 0
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var id = list[i]
+    var name = names && names[id] !== undefined ? String(names[id]) : ""
+    var until = holds && holds[name] !== undefined ? Number(holds[name]) : 0
+    if (!(isFinite(until) && until > t)) out.push(id)
+  }
+  return out
+}
+
+// The next idle check: 150 ms when any live target is free, otherwise the
+// earliest per-name hold, capped at 30 s.
+function nextRemuteWait(names, holds, now) {
+  var base = 150
+  var list = Array.isArray(names) ? names : []
+  var t = Number(now)
+  if (!isFinite(t)) t = 0
+  var earliest = 0
+  var anyFree = false
+  for (var i = 0; i < list.length; i++) {
+    var name = String(list[i] || "")
+    var until = holds && holds[name] !== undefined ? Number(holds[name]) : 0
+    if (!(isFinite(until) && until > t)) {
+      anyFree = true
+      continue
+    }
+    var wait = until - t
+    if (earliest === 0 || wait < earliest) earliest = wait
+  }
+  if (anyFree || earliest === 0) return base
+  return Math.max(base, Math.min(30000, earliest))
+}
+
 // Quickshell's peak is the cube root of the sample amplitude, which is 20 *
 // log10 of the linear amplitude in decibels. The same mapping, and the same
 // -45..-15 dBFS span, as the shell's recording indicator, so a quiet room
@@ -510,9 +637,95 @@ function muteScript(ids, muted) {
   }
   if (clean.length === 0) return ""
   // One wpctl exit per source, reported by id. A shell that exits 0 is not
-  // proof that every source changed; only the "ok <id>" line is.
-  return "status=0; for id in " + clean.join(" ") + "; do if wpctl set-mute \"$id\" "
-    + (muted ? "1" : "0") + "; then echo \"ok $id\"; else echo \"fail $id\"; status=1; fi; done; exit $status"
+  // proof that every source changed; only the "ok <id>" line is. timeout
+  // kills a wpctl stuck on a stalled PipeWire, so it cannot land later; the C
+  // locale keeps any parsed text stable.
+  return "export LC_ALL=C; status=0; for id in " + clean.join(" ")
+    + "; do if timeout -s KILL 2 wpctl set-mute \"$id\" " + (muted ? "1" : "0")
+    + "; then echo \"ok $id\"; else echo \"fail $id\"; status=1; fi; done; exit $status"
+}
+
+// An untyped audio input: Quickshell could not type it, so it has no
+// audio.muted. Video sources (cameras) are not audio and are excluded.
+function isUntypedSourceNode(node) {
+  if (!node || node.isStream || node.isSink || node.audio) return false
+  var type = node.type
+  // Quickshell exposes a node's type as a media class string or as the
+  // PwNodeType flags: Audio=1, Video=2, Stream=4, Source=8, Sink=16.
+  if (typeof type === "number") {
+    return (type & 1) !== 0 && (type & 8) !== 0
+      && (type & 4) === 0 && (type & 16) === 0
+  }
+  var text = String(type || "")
+  if (text.indexOf("Audio/Source") !== -1) return true
+  if (text.indexOf("AudioSource") !== -1) return true
+  return text.indexOf("Audio") !== -1 && text.indexOf("Source") !== -1
+    && text.indexOf("Video") === -1
+}
+
+function unionIds(first, second) {
+  var out = []
+  var lists = [first, second]
+  for (var l = 0; l < lists.length; l++) {
+    var list = Array.isArray(lists[l]) ? lists[l] : []
+    for (var i = 0; i < list.length; i++) {
+      var id = Number(list[i])
+      if (!isFinite(id) || id <= 0 || Math.floor(id) !== id) continue
+      if (out.indexOf(id) === -1) out.push(id)
+    }
+  }
+  return out
+}
+
+function enforceRetryDelay(attempt) {
+  var delays = [1000, 2000, 5000, 10000]
+  var index = Number(attempt)
+  if (!isFinite(index) || index < 0) index = 0
+  index = Math.min(delays.length - 1, Math.floor(index))
+  return delays[index]
+}
+
+// NB-1: keep retrying the source subscription, backing off to 30 s, instead
+// of giving up and missing outside unmutes for the rest of the session.
+function resubscribeDelay(exits) {
+  var n = Number(exits)
+  if (!isFinite(n) || n < 1) return 2000
+  var delay = 2000 * Math.pow(2, Math.floor(n) - 1)
+  return Math.max(2000, Math.min(30000, delay))
+}
+
+// L-A: a failed pactl listing retries at 2/4/8/16/30 s, not every 150 ms. A
+// successful listing resets the attempt count.
+function listingBackoffMs(attempt) {
+  var n = Number(attempt)
+  if (!isFinite(n) || n < 1) return 2000
+  var step = Math.min(4, Math.floor(n) - 1)
+  return Math.min(30000, 2000 * Math.pow(2, step))
+}
+
+// A bind is present only when its chord and its HoldMic signature match. A
+// stale bind on another chord must not make a failed registration verify.
+function bindPresentJson(text, chord, description, ipc) {
+  var list = null
+  try {
+    list = JSON.parse(String(text || ""))
+  } catch (e) {
+    return false
+  }
+  if (!Array.isArray(list)) return false
+  var target = normalizeChord(chord)
+  for (var i = 0; i < list.length; i++) {
+    var bind = list[i]
+    if (!bind || typeof bind !== "object") continue
+    var key = String(bind.key || "")
+    if (bind.mouse === true && /^[0-9]+$/.test(key)) key = "mouse:" + key
+    if (key === "") continue
+    var bindChord = modmaskNames(bind.modmask).concat([key]).join(" + ")
+    if (normalizeChord(bindChord) !== target) continue
+    if (String(bind.description || "").indexOf(description) !== -1) return true
+    if (ipc && String(bind.arg || "").indexOf(ipc) !== -1) return true
+  }
+  return false
 }
 
 // Which requested ids wpctl confirmed. An id with no "ok <id>" line failed,
@@ -569,6 +782,9 @@ function bindLine(chordText, command, description, nonConsuming, release) {
     options.push("transparent = true")
     options.push("ignore_mods = true")
     options.push("non_consuming = true")
+    // NB-5: release after a session lock. Hyprland 0.56 documents locked
+    // binds and its Lua example uses the same option.
+    options.push("locked = true")
   } else if (nonConsuming) {
     options.push("non_consuming = true")
   }
@@ -600,30 +816,22 @@ function unbindScript(chords) {
 // go still fires when another key changed the modifier mask.
 function bindScript(options) {
   var opts = options || {}
-  var mode = opts.mode === "toggle" ? "toggle" : "pushToTalk"
   var consume = opts.consumeKey !== false
   var ipc = opts.ipc || IPC_BASE
   var mainChord = String(opts.chord || "")
-  var secondChord = String(opts.toggleChord || "")
   var lines = []
   var oldChords = []
   if (opts.oldChord) oldChords.push(String(opts.oldChord))
-  if (opts.oldToggleChord) oldChords.push(String(opts.oldToggleChord))
+  var more = Array.isArray(opts.unbindMore) ? opts.unbindMore : []
+  for (var m = 0; m < more.length; m++)
+    if (more[m]) oldChords.push(String(more[m]))
   if (mainChord !== "") oldChords.push(mainChord)
-  if (secondChord !== "" && secondChord !== mainChord) oldChords.push(secondChord)
   var unbind = unbindScript(oldChords)
   if (unbind !== "") lines.push(unbind)
 
   if (mainChord === "") return lines.join("\n")
-
-  if (mode === "toggle") {
-    lines.push(bindLine(mainChord, ipc + " toggleMute x", "HoldMic mute toggle", !consume, false))
-  } else {
-    lines.push(bindLine(mainChord, ipc + " pttDown x", "HoldMic push-to-talk (press)", !consume, false))
-    lines.push(bindLine(mainChord, ipc + " pttUp x", "HoldMic push-to-talk (release)", true, true))
-    if (secondChord !== "" && secondChord !== mainChord)
-      lines.push(bindLine(secondChord, ipc + " toggleMute x", "HoldMic mute toggle", !consume, false))
-  }
+  lines.push(bindLine(mainChord, ipc + " pttDown x", "HoldMic push-to-talk (press)", !consume, false))
+  lines.push(bindLine(mainChord, ipc + " pttUp x", "HoldMic push-to-talk (release)", true, true))
   return lines.join("\n")
 }
 
@@ -631,24 +839,40 @@ if (typeof module !== "undefined") {
   module.exports = {
     PLUGIN_ID: PLUGIN_ID,
     IPC_BASE: IPC_BASE,
-    MODES: MODES,
     MUTE_TARGETS: MUTE_TARGETS,
     DEFAULTS: DEFAULTS,
     RELEASE_DELAY_MAX: RELEASE_DELAY_MAX,
     delayValue: delayValue,
-    releasePlan: releasePlan,
     muteAllowed: muteAllowed,
+    unmuteAllowed: unmuteAllowed,
+    retryAllowed: retryAllowed,
+    idleMuteNeeded: idleMuteNeeded,
+    finishedTap: finishedTap,
+    liveIdsKey: liveIdsKey,
+    mutableByHold: mutableByHold,
+    nextRemuteWait: nextRemuteWait,
+    remuteBackoffMs: remuteBackoffMs,
+    remuteShouldWarn: remuteShouldWarn,
+    intentValid: intentValid,
+    settingsKey: settingsKey,
+    safeMuteAction: safeMuteAction,
     targetRows: targetRows,
     inputsToMute: inputsToMute,
     targetMuted: targetMuted,
     chord: chord,
+    legacyToggleChord: legacyToggleChord,
     normalize: normalize,
     merged: merged,
     keyLabel: keyLabel,
-    modeLabel: modeLabel,
     targetLabel: targetLabel,
     parsePactlSources: parsePactlSources,
-    sourceIds: sourceIds,
+    isUntypedSourceNode: isUntypedSourceNode,
+    unionIds: unionIds,
+    enforceRetryDelay: enforceRetryDelay,
+    resubscribeDelay: resubscribeDelay,
+    listingBackoffMs: listingBackoffMs,
+    bindPresentJson: bindPresentJson,
+    bindHasHoldMic: bindHasHoldMic,
     isMonitorSourceName: isMonitorSourceName,
     isMeterableNode: isMeterableNode,
     peakLevel: peakLevel,

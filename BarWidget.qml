@@ -13,8 +13,8 @@ import "HoldMicModel.js" as Model
 // HoldMic in the Omarchy bar: a muted mic-off glyph at rest, an accent mic in a
 // soft pill while the input is open, a thin level line under it while it hears
 // something, and a small warning dot when the push-to-talk key could not be
-// registered. Left click opens the small settings card; the shortcut (or the
-// toggle key) is what changes the microphone, never a click on the icon.
+// registered. Left click opens the small settings card; the push-to-talk key
+// is the only thing that changes the microphone, never a click on the icon.
 //
 // Everything visual is the host's own: BarIconButton for the slot, sizing,
 // hover, press and tooltip; the Nerd Font mic glyph the built-in Microphone
@@ -32,12 +32,10 @@ BarWidget {
     ? bar.shell.serviceFor(root.moduleName) : null
   readonly property var localSettings: Model.normalize(root.settings)
 
-  readonly property string mode: root.service ? root.service.mode : root.localSettings.mode
   readonly property string muteTarget: root.service ? root.service.muteTarget : root.localSettings.muteTarget
   readonly property bool hasKey: root.service ? root.service.hasKey : root.localSettings.hasKey
   readonly property int releaseDelay: root.service ? root.service.releaseDelayMs : root.localSettings.releaseDelayMs
   readonly property string keyLabel: root.service ? root.service.keyLabel : Model.keyLabel(root.localSettings.chord)
-  readonly property string toggleLabel: root.service ? root.service.toggleLabel : Model.keyLabel(root.localSettings.toggleChord)
   readonly property bool held: root.service ? root.service.held === true : false
   readonly property bool pttUnavailable: root.service ? root.service.bindsOk === false : false
   readonly property string pttProblem: root.service ? String(root.service.bindError || "") : ""
@@ -81,10 +79,12 @@ BarWidget {
       } else if (root.source && name === defaultName) {
         muted = root.defaultKnown ? root.defaultMuted : false
         known = true
-      } else if (Object.prototype.hasOwnProperty.call(states, name)) {
-        // null means a command failed and the state is unconfirmed: count it
-        // as live, never as muted.
-        muted = states[name] === true
+      } else if (Model.isUntypedSourceNode(node)
+          || Object.prototype.hasOwnProperty.call(states, name)) {
+        // A source Quickshell cannot type, or one pactl already named. A
+        // missing or null state is unconfirmed: count it as live.
+        muted = Object.prototype.hasOwnProperty.call(states, name)
+          ? states[name] === true : false
         known = true
       }
       if (!known) continue
@@ -105,7 +105,9 @@ BarWidget {
     name: String(root.source.name || ""),
     muted: root.defaultKnown ? root.defaultMuted : false
   }) : null
-  readonly property bool muted: Model.targetMuted(root.inputRows, root.muteTarget, root.defaultRow)
+  readonly property bool muted: root.service && root.service.entryReady
+    ? root.service.targetMuted
+    : Model.targetMuted(root.inputRows, root.muteTarget, root.defaultRow)
   readonly property bool live: !root.muted
 
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
@@ -127,28 +129,17 @@ BarWidget {
   readonly property string shortProblem: root.pttProblem.length > 56
     ? root.pttProblem.slice(0, 53) + "..." : root.pttProblem
 
-  // Two short lines: the mode, then the state with the key. The tooltip is
-  // the first thing a new user reads, so it says all three. The icon is not a
-  // mute button: only the shortcut or the toggle key changes the microphone.
+  // Two short lines: push to talk, then the state with the key. The icon is
+  // not a mute button: only the shortcut changes the microphone.
   readonly property string tooltipText: {
-    var modeName = Model.modeLabel(root.mode)
     if (root.pttUnavailable)
-      return modeName + "\nPTT off: " + (root.shortProblem || "shortcut not registered")
+      return "Push to talk\nPTT off: " + (root.shortProblem || "shortcut not registered")
         + " · left click for settings"
-    if (root.mode === "toggle") {
-      if (!root.hasKey) return modeName + "\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
-      return modeName + "\n" + (root.muted ? "Muted · press " + root.keyLabel + " to unmute"
-        : "Live · press " + root.keyLabel + " to mute")
-    }
-    if (root.held)
-      return modeName + "\n" + (root.mode === "pushToMute" ? "Muted · push-to-mute held" : "Live · listening")
+    if (root.held) return "Push to talk\nLive · listening"
     if (!root.hasKey)
-      return modeName + "\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
-    if (root.mode === "pushToMute")
-      return modeName + "\n" + (root.muted ? "Muted" : "Live · hold " + root.keyLabel + " to mute")
-    if (root.live)
-      return modeName + "\nLive · listening"
-    return modeName + "\nMuted · hold " + root.keyLabel + " to talk"
+      return "Push to talk\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
+    if (root.live) return "Push to talk\nLive · listening"
+    return "Push to talk\nMuted · hold " + root.keyLabel + " to talk"
   }
 
   implicitWidth: button.implicitWidth
@@ -186,10 +177,9 @@ BarWidget {
   // the key being pressed cannot fire push-to-talk, and a full-screen
   // click-through overlay turns the next mouse button into a shortcut too.
 
-  property string capturing: ""      // "" | "key" | "toggle"
+  property string capturing: ""      // "" | "key"
   property bool checking: false
   property string captureMessage: ""
-  property string pendingKind: ""
   property string pendingKey: ""
   property string pendingModifiers: ""
   property string pendingChord: ""
@@ -208,7 +198,6 @@ BarWidget {
     root.capturing = ""
     root.checking = false
     root.captureMessage = ""
-    root.pendingKind = ""
     root.pendingKey = ""
     root.pendingModifiers = ""
     root.pendingChord = ""
@@ -246,7 +235,7 @@ BarWidget {
       root.captureMessage = "That key cannot be used"
       return
     }
-    root.checkCapture(root.capturing, captured.key, captured.modifiers, captured.chord)
+    root.checkCapture(captured.key, captured.modifiers, captured.chord)
   }
 
   function handleCaptureMouse(button) {
@@ -259,24 +248,14 @@ BarWidget {
       root.captureMessage = "Use the middle, back or forward button"
       return
     }
-    root.checkCapture(root.capturing, key, "", key)
+    root.checkCapture(key, "", key)
   }
 
-  function checkCapture(kind, key, modifiers, chord) {
+  function checkCapture(key, modifiers, chord) {
     if (conflictProcess.running) {
       root.captureMessage = "Still checking the last shortcut"
       return
     }
-    var current = Model.normalize(root.settings)
-    if (kind === "key" && chord === current.toggleChord) {
-      root.captureMessage = "Already the toggle key"
-      return
-    }
-    if (kind === "toggle" && chord === current.chord) {
-      root.captureMessage = "Already push-to-talk"
-      return
-    }
-    root.pendingKind = kind
     root.pendingKey = key
     root.pendingModifiers = modifiers
     root.pendingChord = chord
@@ -297,14 +276,10 @@ BarWidget {
       return
     }
     var next = Model.merged(root.settings)
-    if (root.pendingKind === "toggle") next.toggleKey = root.pendingChord
-    else {
-      next.key = root.pendingKey
-      next.modifiers = root.pendingModifiers
-    }
+    next.key = root.pendingKey
+    next.modifiers = root.pendingModifiers
     root.capturing = ""
     root.captureMessage = ""
-    root.pendingKind = ""
     root.pendingKey = ""
     root.pendingModifiers = ""
     root.pendingChord = ""
@@ -389,27 +364,31 @@ BarWidget {
     root.level = 0
     root.peakNow = 0
   }
+  onHeldChanged: if (!root.held) {
+    root.level = 0
+    root.peakNow = 0
+  }
 
   PwObjectTracker { objects: root.deviceNodes }
 
-  // Destroyed when not live, so nothing captures while muted. Hotplug adds and
-  // removes one delegate with the model.
+  // Metering is a hold-only activity; streams plus a 60 fps timer while the
+  // mic is idle would keep it awake forever. Destroyed when not held.
   Instantiator {
     model: root.monitorNames
-    active: root.live
+    active: root.live && root.held
     delegate: PwNodePeakMonitor {
       required property var modelData
       node: root.nodeFor(String(modelData))
-      enabled: root.live
+      enabled: root.live && root.held
       onPeakChanged: root.notePeak(peak)
     }
   }
 
-  // Fast attack from the peak itself, a 150 ms linear fall, 60 fps while live.
+  // Fast attack from the peak itself, a 150 ms linear fall, 60 fps while held.
   Timer {
     interval: 16
     repeat: true
-    running: root.live && root.monitorNames.length > 0
+    running: root.live && root.held && root.monitorNames.length > 0
     onTriggered: {
       root.level = Math.max(root.peakNow, root.level - 16 / 150)
       root.peakNow = 0
@@ -512,7 +491,7 @@ BarWidget {
       width: parent ? parent.width : Style.space(300)
       spacing: Style.space(4)
 
-      // Header: the same glyph, the state, and the mode in one line.
+      // Header: the same glyph and the state.
       Item {
         width: parent.width
         implicitHeight: Math.max(mark.implicitHeight, header.implicitHeight) + Style.space(6)
@@ -548,7 +527,7 @@ BarWidget {
 
           Text {
             width: parent.width
-            text: root.stateWord + " · " + Model.modeLabel(root.mode)
+            text: root.stateWord + " · Push to talk"
             textFormat: Text.PlainText
             color: root.stateColor
             font.family: root.family
@@ -582,41 +561,6 @@ BarWidget {
         onClicked: root.beginCapture("key")
       }
 
-      Row {
-        width: parent.width
-        spacing: Style.space(6)
-
-        Button {
-          width: parent.width - (clearToggle.visible ? clearToggle.width + parent.spacing : 0)
-          leftAlign: true
-          bordered: true
-          text: root.capturing === "toggle"
-            ? "Toggle key: press a key..."
-            : "Toggle key: " + (root.toggleLabel !== "" ? root.toggleLabel : "not set")
-          foreground: root.popupText
-          background: "transparent"
-          accent: root.accent
-          fontFamily: root.family
-          fontSize: Style.font.bodySmall
-          onClicked: root.beginCapture("toggle")
-        }
-
-        Button {
-          id: clearToggle
-          text: "Clear"
-          visible: root.toggleLabel !== ""
-          foreground: root.popupText
-          background: "transparent"
-          accent: root.accent
-          fontFamily: root.family
-          fontSize: Style.font.bodySmall
-          onClicked: {
-            root.captureMessage = ""
-            root.setSetting("toggleKey", "")
-          }
-        }
-      }
-
       Text {
         width: parent.width
         visible: root.capturing !== ""
@@ -640,30 +584,6 @@ BarWidget {
       }
 
       PanelSeparator { foreground: root.popupText }
-
-      PanelSectionHeader {
-        text: "Mode"
-        foreground: root.popupText
-        fontFamily: root.family
-      }
-
-      // ButtonGroup is the shipped kit's "pick one of N" row; the popup-menu
-      // row type belongs to the newer dev tree and is not in 4.5.0.
-      ButtonGroup {
-        width: parent.width
-        options: [
-          { value: "pushToTalk", label: "Talk" },
-          { value: "pushToMute", label: "Mute" },
-          { value: "toggle", label: "Toggle" }
-        ]
-        value: root.mode
-        foreground: root.popupText
-        background: "transparent"
-        accent: root.accent
-        fontFamily: root.family
-        fontSize: Style.font.bodySmall
-        onChanged: function(value) { root.setSetting("mode", value) }
-      }
 
       PanelSectionHeader {
         text: "Mute target"
@@ -717,24 +637,7 @@ BarWidget {
 
         Text {
           width: parent.width
-          text: root.mode === "toggle"
-            ? (root.hasKey ? "Press " + root.keyLabel + " to toggle" : "No shortcut set")
-            : (root.hasKey
-              ? (root.mode === "pushToMute"
-                ? "Hold " + root.keyLabel + " to mute"
-                : "Hold " + root.keyLabel + " to talk")
-              : "No shortcut set")
-          textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
-          color: root.popupDim
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-        }
-
-        Text {
-          width: parent.width
-          visible: root.toggleLabel !== "" && root.mode !== "toggle"
-          text: "Toggle with " + root.toggleLabel
+          text: root.hasKey ? "Hold " + root.keyLabel + " to talk" : "No shortcut set"
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
           color: root.popupDim
@@ -766,7 +669,6 @@ BarWidget {
 
         Text {
           width: parent.width
-          visible: root.mode !== "toggle"
           text: root.muteTarget === "allInputs"
             ? "Every input, including virtual sources, so a device picked by name cannot stay open."
             : "Only the default input."
@@ -778,6 +680,13 @@ BarWidget {
         }
       }
     }
+  }
+
+  Component.onDestruction: {
+    // A destroyed widget must not leave the service with binds paused.
+    if ((root.capturing !== "" || root.checking)
+        && root.service && typeof root.service.resumeBinds === "function")
+      root.service.resumeBinds()
   }
 
   // While capturing, a click-through surface over the whole output turns the

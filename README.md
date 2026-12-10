@@ -1,7 +1,7 @@
 # HoldMic for Omarchy
 
-Push-to-talk and a mute toggle for your microphone, in the Omarchy bar. Pure
-QML: no background binary, no packages, no group changes, no downloads.
+Push-to-talk for your microphone, in the Omarchy bar. Pure QML: no background
+binary, no packages, no group changes, no downloads.
 
 ```sh
 omarchy plugin add https://github.com/stovness/holdmic-omarchy --enable
@@ -13,44 +13,36 @@ plugin, and `--enable` puts it on the bar in one step.
 
 ## Using it
 
-- **Left click** opens a small card to set the push-to-talk and toggle keys,
-  switch mode and mute target. Right click does nothing.
-- Click a shortcut row, then press a key or a mouse side button. Esc cancels.
+- **Left click** opens a small card to set the push-to-talk key, the mute
+  target and the release delay. Right click does nothing.
+- Click the shortcut row, then press a key or a mouse side button. Esc cancels.
   The chord is saved into `shell.json` and bound at once. If another Hyprland
   bind already uses it, the row says so and nothing is saved.
-- The microphone changes from the shortcut (or the toggle key), never from a
-  click on the icon.
+- Hold the key to talk. The microphone is open only while held (plus any release
+  delay), and muted otherwise, never from a click on the icon.
 - The icon is a dimmed mic-off while muted, an accent mic in a soft pill while
-  the input is open, with a thin level line under it while it hears something.
-  A small red dot means the push-to-talk key could not be registered; left
-  click still opens the card.
+  it is open, with a thin level line under it while it hears something. A small
+  red dot means the push-to-talk key could not be registered; left click still
+  opens the card.
 
-The tooltip says state, mode and key, for example `Muted · hold Mouse 5 to talk`.
+The tooltip says state and key, for example `Push to talk` over
+`Muted · hold Mouse 5 to talk`.
 
 ## Push-to-talk
 
-The plugin registers the keys with Hyprland when it loads, so they work right
-after enablement. Defaults: push-to-talk on **mouse:276** (the second side
-button, "Mouse 5"), nothing else.
+The plugin registers the key with Hyprland when it loads, so it works right
+after enablement. Default: **mouse:276** (the second side button, "Mouse 5").
 
 | Setting     | Default       | Meaning |
 |-------------|---------------|---------|
 | `key`       | `mouse:276`   | Key or mouse button. Mouse buttons are `mouse:272` (left) through `mouse:276`. Any Hyprland keysym works too, e.g. `F9` or `XF86AudioMicMute`. |
 | `modifiers` | empty         | `SUPER`, `ALT`, `CTRL`, `SHIFT`, alone or combined with `+`. |
-| `mode`      | `pushToTalk`  | `pushToTalk` mutes while idle and opens the mic while held. `pushToMute` is the reverse: live until held. `toggle` makes the key a plain mute toggle. |
 | `muteTarget`| `allInputs`   | `allInputs` or `defaultInput`. |
 | `consumeKey`| `true`        | When false, the key still reaches the focused app while it drives push-to-talk. |
-| `toggleKey` | empty         | Optional second key that toggles mute in push-to-talk and push-to-mute modes. |
-| `releaseDelayMs` | `0`      | How long the microphone stays as the release left it, in milliseconds (0 to 2000). Push-to-talk stays open, push-to-mute stays muted. A press during the delay cancels it, so quick presses do not blip. Toggle mode ignores it. |
+| `releaseDelayMs` | `0`      | How long the microphone stays open after the release, in milliseconds (0 to 2000). A press during the delay cancels it, so quick presses do not blip. |
 
-The card's **Release delay** field sets the delay without a file edit. The
-microphone is still shown live while a push-to-talk delay is running, and the
-pending mute always fires: a re-press cancels it cleanly, a settings change
-keeps the pending mute alive, and a plugin teardown mutes immediately rather
-than leaving the mic open.
-
-Set the keys from the card's shortcut rows, or inline on the widget's entry in
-`~/.config/omarchy/shell.json`, which is where the card writes them. A captured
+Set the key from the card's shortcut row, or inline on the widget's entry in
+`~/.config/omarchy/shell.json`, which is where the card writes it. A captured
 mouse shortcut uses the middle, back or forward button (`mouse:274`,
 `mouse:275`, `mouse:276`); left and right click are refused so the icon cannot
 become a second mute button. For example:
@@ -58,13 +50,29 @@ become a second mute button. For example:
 ```sh
 omarchy bar set uk.stov.holdmic key F9
 omarchy bar set uk.stov.holdmic modifiers SUPER
-omarchy bar set uk.stov.holdmic mode pushToTalk
+omarchy bar set uk.stov.holdmic releaseDelayMs 250
 ```
 
-In push-to-talk mode the service mutes on load, so the microphone is never open
-while idle. Re-registration follows a Hyprland config reload and any settings
-change; the old key is unbound first, and disabling or removing the plugin
-unbinds everything.
+The microphone is kept muted whenever the key is not held and no release delay
+is pending. If something unmutes a target input from outside, or a new input
+appears, HoldMic notices (PipeWire mute changes and `pactl subscribe` source
+events, coalesced briefly), mutes it again, confirms the change and retries
+with backoff if the command fails. The source subscription keeps retrying with
+a backoff capped at 30 s if PipeWire goes away; a failed source listing retries
+at 2, 4, 8, 16, then 30 s, and a successful listing resets that. A source
+that keeps being unmuted gets a warning in the journal and its own growing
+backoff, so a newly appeared input is still muted while another one is held
+back; it stays shown live, so the widget never lies about it.
+
+Old configs that still carry `mode` or `toggleKey` load as push-to-talk and
+ignore those keys; the next save drops them. A HoldMic-signed toggle-key bind
+left by an older build is unbound on first load and the key dropped; a user
+bind on the same chord is left alone.
+
+Re-registration follows a Hyprland config reload and any settings change; the
+old key is unbound first, and disabling or removing the plugin unbinds
+everything. The release half is registered locked, so a session lock after the
+press still releases the microphone.
 
 The plugin owns the chord it is given. A bind on the same chord is replaced
 while HoldMic is enabled, and unbinding takes the whole chord with it, the way
@@ -80,17 +88,17 @@ its card, the tooltip says why push-to-talk is off, and the red dot marks it.
 virtual source (a filter chain in front of the USB mic, say) leaves the hardware
 mic open to an app that selects a device by name.
 
-`defaultInput` changes only the default source and is cheaper. The service
-tracks which nodes it changed, so a push-to-mute release restores exactly those
-and leaves a microphone you muted yourself alone. Push-to-talk deliberately
-opens every input while held, because holding the key is the request to talk.
+`defaultInput` changes only the default source and is cheaper. Holding the key
+deliberately opens every input in the target, because holding the key is the
+request to talk; the release covers the inputs that were opened even if the
+target changed in between.
 
 ## Level line
 
-While the input is open, a thin line under the mic follows the loudest input.
-It runs one Quickshell peak monitor per input it can meter: physical ALSA, USB
-and Bluetooth microphones. They are created and destroyed with the live state,
-so nothing captures while muted.
+While the key is held, a thin line under the mic follows the loudest input. It
+runs one Quickshell peak monitor per input it can meter: physical ALSA, USB and
+Bluetooth microphones. They are created and destroyed with the held state, so
+nothing captures while muted.
 
 A virtual filter-chain source such as `hushmic_source` cannot be metered by
 Quickshell; it is skipped silently. Its physical feed is metered directly, so
@@ -108,10 +116,10 @@ omarchy plugin update uk.stov.holdmic
 omarchy plugin remove uk.stov.holdmic
 ```
 
-Removing the plugin unbinds its keys, so Hyprland keeps nothing behind.
+Removing the plugin unbinds its key, so Hyprland keeps nothing behind.
 
 The full HoldMic desktop app still exists for non-Omarchy systems, with tray
-icon, shortcut editor and the same push-to-talk modes.
+icon and shortcut editor.
 
 ## Licence
 
