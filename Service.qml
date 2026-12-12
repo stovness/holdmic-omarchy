@@ -89,17 +89,17 @@ Item {
   property string legacyBindsOutput: ""
   property bool legacyBindsStreamDone: false
   property int legacyBindsExitCode: -2
-  // Ids a push-to-talk press opened, so a release after a target change still
-  // covers them (L2).
-  property var openedIds: []
-  property var openedNames: ({})
+  // The toggle session's book: the identity snapshot taken at the press, the
+  // ids opened since, and whether the toggle-on open has run. Every decision
+  // that changes it lives in HoldMicModel.js.
+  property var book: Model.emptyBook()
+  // The default input last acted on, so a default change can mute the former
+  // one. It only advances once that change has been handled.
+  property int knownDefaultId: 0
+  property string knownDefaultName: ""
   property int enforceAttempt: 0
   // Consecutive failed pactl listings; drives the capped listing backoff (L-A).
   property int listFailures: 0
-  // The ids the last action changed, so teardown can mute without listing
-  // every input again.
-  property var lastInputIds: []
-  property var lastNames: ({})
   // Re-mute loop bookkeeping: how often each input was found live while idle,
   // when we warned about it, and how long to hold off before trying again.
   property var remuteCounts: ({})
@@ -195,6 +195,9 @@ Item {
         seen.push(name)
         continue
       }
+      // The pactl listing is the membership source, so a node with no audio
+      // object and no usable type is still a real input when the listing
+      // names it. Only audio ids are ever published, so no driver row.
       var known = Object.prototype.hasOwnProperty.call(states, name)
       if (!Model.isUntypedSourceNode(node) && !known) continue
       rows.push({
@@ -821,22 +824,27 @@ Item {
     } else if (releaseTimer.running) {
       root.startRelease(Math.max(0, root.releaseDeadline - Date.now()))
     } else if (wasToggledOn) {
-      root.enforceIdle()
+      // A toggle that was on must close everything it opened before the new
+      // target can hide them (M2).
+      root.closeMute("")
     }
   }
 
   // A device appeared or went while we are idle: a new input must not be left
   // open, and it bypasses any backoff hold on another input (NB-4). A mute
   // change on an existing input reaches the liveKey handler below. While
-  // toggle is on, a new input follows that state and is opened.
+  // toggle is on, a genuinely new input follows that state and is opened.
   property bool nodeRefreshQueued: false
   onDeviceNodesChanged: {
     root.scheduleIdleCheck(true)
     root.hotplugOpen()
   }
+  // A default change is separate: with the default as target the former one
+  // is no longer the target and is muted, while the new one only follows the
+  // toggle if it is a new device.
   onDefaultSourceChanged: {
     root.scheduleIdleCheck(true)
-    root.hotplugOpen()
+    root.hotplugDefaultChange()
   }
   onDefaultKnownChanged: root.scheduleIdleCheck()
   // Any change in the set of live target ids, even while the target stays
@@ -926,14 +934,122 @@ Item {
     return until > Date.now()
   }
 
-  // While toggle is on, a hotplugged input follows the current state: it is
-  // opened, once, and not enforced again (an outside mute is left alone).
+  // The last pactl listing as membership. On the real shell a non-default
+  // source node can carry no audio object and no usable type, so the listing
+  // is the only source that sees every real source. Monitors are dropped
+  // inside the model.
+  function sourceListing() {
+    var out = []
+    var states = root.sourceStates || ({})
+    for (var name in states)
+      out.push({ name: String(name), muted: states[name] === true })
+    return out
+  }
+
+  // The one audio input list: listing sources, typed or untyped audio nodes,
+  // and the default, without monitors, drivers, video or MIDI.
+  function currentInputEntries() {
+    return Model.audioInputs(root.sourceListing(), root.deviceNodes,
+      root.defaultSource, root.defaultKnown ? root.defaultMuted : false)
+  }
+
+  // Node liveness for the opened record. This is deliberately broader than
+  // the input list: it only proves an opened id still belongs to its node, so
+  // a listing that shrank can never turn a live opened input into a leak.
+  function liveNodeEntries() {
+    return Model.liveNodes(root.deviceNodes, root.defaultSource)
+  }
+
+  function defaultId() {
+    var current = root.defaultSource
+    return current && current.id > 0 ? Number(current.id) : 0
+  }
+
+  function noteCurrentDefault() {
+    var current = root.defaultSource
+    if (!current || !(current.id > 0)) return
+    root.knownDefaultId = Number(current.id)
+    root.knownDefaultName = String(current.name || "")
+  }
+
+  // The one close path: Toggle off, a push-to-talk release, a settings or mode
+  // change while toggled on, and teardown. The model prunes the record to ids
+  // that are still the same live node and returns the target plus the opened
+  // ids that remain.
+  function closePlan() {
+    var plan = Model.bookClose(root.book, root.currentInputEntries(),
+      root.liveNodeEntries(), root.muteTarget, root.defaultId())
+    root.book = plan.book
+    return plan.ids
+  }
+
+  function closeMute(sound) {
+    root.enqueue({ kind: "ids", ids: root.closePlan(), muted: true,
+      retry: false, sound: sound })
+  }
+
+  // A device appeared or went. While toggle is on, a genuinely new input
+  // follows the toggle (all-input target only); every input that was already
+  // there, or that shares a name with one, keeps its mute. The model extends
+  // the snapshot whatever the target, so a mic seen during the session cannot
+  // be unmuted by a later default change (M1).
   function hotplugOpen() {
     if (root.tearingDown || !root.settingsReady) return
-    if (!Model.toggleOpenNeeded(root.mode, root.toggleOn)) return
-    for (var i = 0; i < root.actionQueue.length; i++)
-      if (root.actionQueue[i].kind === "open") return
-    root.enqueue({ kind: "open" })
+    var plan = Model.bookAfterDevice(root.book, root.currentInputEntries(),
+      root.liveNodeEntries(), root.mode, root.toggleOn, root.muteTarget)
+    root.book = plan.book
+    if (plan.openIds.length === 0) return
+    root.enqueue({ kind: "ids", ids: plan.openIds, muted: false, retry: false })
+  }
+
+  // The default source changed. With the default as target the former default
+  // is muted and stays in the record until that mute confirms; a new default
+  // that is already live joins the record, while a muted one keeps its mute.
+  // With every input as target this is an ordinary device change. A transient
+  // null default advances nothing (L6).
+  function hotplugDefaultChange() {
+    if (root.tearingDown) return
+    var current = root.defaultSource
+    var newId = current && current.id > 0 ? Number(current.id) : 0
+    var newName = current ? String(current.name || "") : ""
+    if (!(newId > 0)) return
+    var oldId = root.knownDefaultId
+    var oldName = root.knownDefaultName
+    root.knownDefaultId = newId
+    root.knownDefaultName = newName
+    if (!root.settingsReady) return
+    var plan = Model.bookAfterDefault(root.book, root.currentInputEntries(),
+      root.liveNodeEntries(), oldId, oldName, newId, root.mode, root.toggleOn,
+      root.muteTarget)
+    root.book = plan.book
+    if (plan.muteIds.length > 0) {
+      root.cancelUnmuteRetry(plan.muteIds)
+      root.enqueue({ kind: "ids", ids: plan.muteIds, muted: true,
+        retry: false, force: true, park: plan.parkMute === true })
+    }
+    if (plan.openIds.length > 0)
+      root.enqueue({ kind: "ids", ids: plan.openIds, muted: false, retry: false })
+  }
+
+  // A pending unmute retry for an input that is about to be muted would undo
+  // that mute a moment later. Drop only those ids: other failed opens keep
+  // their retry (L7).
+  function cancelUnmuteRetry(ids) {
+    if (root.retryMuted !== false) return
+    var drop = Model.unionIds(ids, [])
+    var left = Model.withoutIds(root.retryIds, drop)
+    root.retryIds = left
+    if (left.length === 0) setterRetryTimer.stop()
+    var queue = []
+    for (var q = 0; q < root.actionQueue.length; q++) {
+      var action = root.actionQueue[q]
+      if (action.kind === "ids" && action.retry === true && action.muted === false) {
+        action.ids = Model.withoutIds(action.ids, drop)
+        if (action.ids.length === 0) continue
+      }
+      queue.push(action)
+    }
+    root.actionQueue = queue
   }
 
   function enforceIdle(retry) {
@@ -970,7 +1086,18 @@ Item {
   // Push-to-talk held: open every input, not just the ones this plugin muted.
   // The press is the transition the open sound belongs to.
   function requestOpen() {
-    root.enqueue({ kind: "open", sound: "press" })
+    var generation = root.intentGeneration
+    // List first: a node-only list can collapse to the default on the real
+    // shell. A release or a new intent while the listing runs drops the open;
+    // the release mute still closes what it can see.
+    root.listSources(function() {
+      if (root.tearingDown || root.mode === "toggle" || !root.held) return
+      if (!root.intentCurrent(generation)) return
+      var entries = root.currentInputEntries()
+      var ids = Model.toggleOpenIds(entries, root.muteTarget, root.defaultId())
+      root.book = Model.bookOpen(root.book, entries, ids)
+      root.enqueue({ kind: "ids", ids: ids, muted: false, retry: false, sound: "press" })
+    })
   }
 
   function bumpIntent() {
@@ -1053,8 +1180,6 @@ Item {
           known[source.id] = String(source.name || "")
           root.entryNames = known
         }
-        root.lastInputIds = [source.id]
-        root.lastNames = root.namesForIds([source.id])
         root.noteRemute([source.id])
         root.setMute([source.id], true)
         return
@@ -1069,20 +1194,12 @@ Item {
       return
     }
     if (action.kind === "ids") {
-      root.setMute(action.ids, action.muted, action.retry === true, action.sound)
+      root.setMute(action.ids, action.muted, action.retry === true, action.sound,
+        action.force === true, action.park === true)
       return
     }
-    if (root.muteTarget === "defaultInput") {
-      root.applyDefaultInput(action)
-      return
-    }
-    root.listSources(function(sources) {
-      if (!root.intentCurrent(action.generation) && !root.safeMuteAction(action)) {
-        root.finishAction()
-        return
-      }
-      root.applyAllInputs(sources, action)
-    })
+    // An action this build does not know must not wedge the queue.
+    root.finishAction()
   }
 
   function finishAction() {
@@ -1094,26 +1211,37 @@ Item {
     if (!root.busy && root.actionQueue.length === 0) root.releasePending = false
   }
 
-  // A toggle press is one intent: open every target while toggled on, mute
-  // every target while toggled off. The decision is re-checked after the
-  // listing, so a press that was overtaken cannot flip the state.
+  // A toggle press is one intent: open every target while toggled on, close
+  // every target while toggled off. On lists first: the listing is the
+  // membership source, and the press snapshot is re-taken once it returns so
+  // every real source is known and opened. Off uses the one close path.
   function applyToggle(action) {
-    var kind = action.on === true ? "open" : "mute"
-    if (root.muteTarget === "defaultInput") {
-      root.applyDefaultInput({
-        kind: kind, generation: action.generation, sound: action.sound
+    if (action.on === true) {
+      root.listSources(function() {
+        if (!root.toggleActionCurrent(action)) {
+          root.finishAction()
+          return
+        }
+        var entries = root.currentInputEntries()
+        root.book = Model.bookTogglePress(root.book, entries)
+        var ids = Model.toggleOpenIds(entries, root.muteTarget, root.defaultId())
+        root.book = Model.bookOpen(root.book, entries, ids)
+        if (ids.length === 0) {
+          root.book = Model.bookMarkReady(root.book)
+          root.hotplugOpen()
+          root.finishAction()
+          return
+        }
+        root.setMute(ids, false, false, action.sound)
       })
       return
     }
-    root.listSources(function(sources) {
-      if (!root.toggleActionCurrent(action)) {
-        root.finishAction()
-        return
-      }
-      root.applyAllInputs(sources, {
-        kind: kind, generation: action.generation, sound: action.sound
-      })
-    })
+    var ids = root.closePlan()
+    if (ids.length === 0) {
+      root.finishAction()
+      return
+    }
+    root.setMute(ids, true, false, action.sound)
   }
 
   // The last check before a mute is issued. A released key with a delay
@@ -1123,102 +1251,23 @@ Item {
     return Model.muteAllowed(root.mode, root.toggleOn, root.held, releaseTimer.running)
   }
 
-  function applyDefaultInput(action) {
-    var source = root.defaultSource
-    if (!source || !(source.id > 0)) {
-      root.finishAction()
-      return
-    }
-    if (String(source.name || "") !== "") {
-      var known = ({})
-      for (var k in root.entryNames) known[k] = root.entryNames[k]
-      known[source.id] = String(source.name || "")
-      root.entryNames = known
-    }
-    if (action.kind === "open") {
-      root.openedIds = [source.id]
-      root.openedNames = root.namesForIds(root.openedIds)
-    }
-    var ids = [source.id]
-    // A push-to-talk release must also cover inputs an earlier open action
-    // opened, even when the target changed to the default in between (L2).
-    if (action.kind === "mute")
-      ids = Model.unionIds(ids, root.liveStoredIds(root.openedIds, root.openedNames))
-    root.lastInputIds = ids
-    root.lastNames = root.namesForIds(ids)
-    root.setMute(ids, action.kind === "mute", false, action.sound)
-  }
-
-  // [{ id, name, muted }] for every non-monitor input. pactl names them
-  // (including virtual sources Quickshell cannot type); the PipeWire model
-  // supplies the node id wpctl needs. Typed nodes are added even when pactl
-  // has not caught up, so a just-appeared mic is enforced too.
+  // Enforcement uses the fresh listing for membership and mute state; the
+  // model drops monitors and anything the listing does not name that is not a
+  // typed or untyped audio node.
   function inputEntries(sources) {
-    var entries = []
-    var seen = []
-    var list = Array.isArray(sources) ? sources : []
-    for (var i = 0; i < list.length; i++) {
-      var source = list[i]
-      if (!source || source.monitor || !source.name) continue
-      var node = root.nodeFor(source.name)
-      if (!node || !(node.id > 0) || seen.indexOf(node.id) !== -1) continue
-      seen.push(node.id)
-      entries.push({
-        id: node.id,
-        name: String(source.name),
-        muted: node.audio ? node.audio.muted === true : source.muted === true
-      })
-    }
-    for (var n = 0; n < root.deviceNodes.length; n++) {
-      var typed = root.deviceNodes[n]
-      if (!typed || !typed.audio || !(typed.id > 0) || seen.indexOf(typed.id) !== -1) continue
-      if (Model.isMonitorSourceName(typed.name)) continue
-      seen.push(typed.id)
-      entries.push({ id: typed.id, name: String(typed.name || ""), muted: typed.audio.muted === true })
-    }
-    var current = root.defaultSource
-    if (current && current.id > 0 && seen.indexOf(current.id) === -1)
-      entries.push({
-        id: current.id,
-        name: String(current.name || ""),
-        muted: root.defaultKnown ? root.defaultMuted : false
-      })
+    var entries = Model.audioInputs(sources, root.deviceNodes, root.defaultSource,
+      root.defaultKnown ? root.defaultMuted : false)
     var names = ({})
-    for (var e = 0; e < entries.length; e++) names[entries[e].id] = entries[e].name
+    for (var i = 0; i < entries.length; i++) names[entries[i].id] = entries[i].name
     root.entryNames = names
     return entries
   }
 
-  // Mute ids already known before any listing: typed device nodes and the
-  // default. Untyped sources come from the listing that follows.
-  function typedInputIds() {
-    var ids = []
-    for (var i = 0; i < root.deviceNodes.length; i++) {
-      var node = root.deviceNodes[i]
-      if (!node || !(node.id > 0) || !node.audio) continue
-      if (Model.isMonitorSourceName(node.name)) continue
-      ids.push(node.id)
-    }
-    var current = root.defaultSource
-    if (current && current.id > 0) ids.push(current.id)
-    return Model.unionIds(ids, [])
-  }
-
-  // Push-to-talk idle: mute what is already known at once, then list for the
-  // rest. A slow pipewire-pulse no longer keeps the mic open for 3 s. The
-  // trigger is passed only by a real release, so a mute started by a settings
-  // change cannot play the off sound.
+  // Push-to-talk idle: the one close path mutes the inputs the press opened
+  // plus the current target. The trigger is passed only by a real release, so
+  // a settings-change mute stays silent.
   function requestReleaseMute(trigger) {
-    var sound = trigger === "release" ? "release" : ""
-    if (root.muteTarget === "defaultInput") {
-      root.enqueue({ kind: "mute", sound: sound })
-      return
-    }
-    var known = Model.unionIds(root.liveStoredIds(root.openedIds, root.openedNames),
-      root.typedInputIds())
-    if (known.length > 0)
-      root.enqueue({ kind: "ids", ids: known, muted: true, retry: false, sound: sound })
-    root.enqueue({ kind: "mute", sound: sound })
+    root.closeMute(trigger === "release" ? "release" : "")
   }
 
   // Idle in push-to-talk with allInputs: mute whichever target inputs are
@@ -1231,8 +1280,6 @@ Item {
       return
     }
     var entries = root.inputEntries(sources)
-    root.lastInputIds = entries.map(function(entry) { return entry.id })
-    root.lastNames = root.namesForIds(root.lastInputIds)
     var listFailed = root.pactlLastExitCode !== 0
     if (listFailed) root.scheduleListRetry()
     var ids = Model.mutableByHold(
@@ -1250,50 +1297,9 @@ Item {
     root.setMute(ids, true)
   }
 
-  function applyAllInputs(sources, action) {
-    var entries = root.inputEntries(sources)
-    var ids = []
-    for (var i = 0; i < entries.length; i++)
-      ids.push(entries[i].id)
-    root.lastInputIds = ids.slice()
-    root.lastNames = root.namesForIds(ids)
-    if (action.kind === "open") {
-      root.openedIds = ids.slice()
-      root.openedNames = root.namesForIds(ids)
-    }
-    var change = ids
-    if (action.kind === "mute")
-      change = Model.unionIds(change, root.liveStoredIds(root.openedIds, root.openedNames))
-    if (action.kind === "mute" && root.pactlLastExitCode !== 0)
-      root.scheduleListRetry()
-    root.setMute(change, action.kind === "mute", false, action.sound)
-  }
-
-  function namesForIds(ids) {
-    var names = ({})
-    for (var i = 0; i < ids.length; i++) {
-      var name = root.entryNames[ids[i]]
-      if (name) names[ids[i]] = String(name)
-    }
-    return names
-  }
-
-  // Keep only stored ids whose current node still has the recorded name.
-  function liveStoredIds(ids, names) {
-    var out = []
-    for (var i = 0; i < ids.length; i++) {
-      var id = ids[i]
-      var name = names ? names[id] : ""
-      if (!name) continue
-      var node = root.nodeFor(name)
-      if (node && node.id === id) out.push(id)
-    }
-    return Model.unionIds(out, [])
-  }
-
   // Every mute path converges here. The sound trigger rides along so a
   // confirmed transition can play once it is real.
-  function setMute(ids, muted, isRetry, sound) {
+  function setMute(ids, muted, isRetry, sound, force, park) {
     // Drop one that is no longer allowed
     // instead of muting a held or release-pending microphone. An unmute has
     // the opposite rule: it may only run while the key is still held, so a
@@ -1302,7 +1308,18 @@ Item {
       root.finishAction()
       return
     }
-    if (muted === true && !root.mutedActionAllowed()) {
+    // A forced former-default mute must not land on the input that is the
+    // default again by the time it runs (a flap A to B to A, L6).
+    if (force === true) {
+      ids = Model.forceMuteIds(ids, root.defaultId(), root.toggleOn)
+      if (ids.length === 0) {
+        root.finishAction()
+        return
+      }
+    }
+    // A former default's mute is not the user's target any more, so it is
+    // allowed while toggle is still on (force).
+    if (muted === true && force !== true && !root.mutedActionAllowed()) {
       root.finishAction()
       return
     }
@@ -1316,6 +1333,8 @@ Item {
     root.setterIds = Array.isArray(ids) ? ids.slice() : []
     root.setterMuted = muted === true
     root.setterRetry = isRetry === true
+    root.setterForce = force === true
+    root.setterPark = park === true
     root.setterHandled = false
     root.setterStreamDone = false
     root.setterExited = false
@@ -1333,6 +1352,8 @@ Item {
   property string setterSound: ""
   property bool setterMuted: true
   property bool setterRetry: false
+  property bool setterForce: false
+  property bool setterPark: false
   property bool setterHandled: true
   property bool setterStreamDone: false
   property bool setterExited: false
@@ -1341,6 +1362,8 @@ Item {
   property string setterError: ""
   property var retryIds: []
   property bool retryMuted: true
+  property bool retryForce: false
+  property bool retryPark: false
   property string retrySound: ""
 
   // Only untyped sources are published here; a typed node's live audio.muted
@@ -1350,6 +1373,7 @@ Item {
     for (var i = 0; i < ids.length; i++) {
       var id = ids[i]
       var name = root.entryNames[id]
+      if (!name && root.book.openedNames) name = root.book.openedNames[id]
       if (!name) continue
       var node = root.nodeFor(name)
       if (node && node.audio) continue
@@ -1373,13 +1397,33 @@ Item {
     var ids = root.setterIds.slice()
     var muted = root.setterMuted
     var wasRetry = root.setterRetry
+    var wasForced = root.setterForce
+    var wasParked = root.setterPark
     var generation = root.setterGeneration
     var sound = root.setterSound
     var result = Model.parseMuteResults(root.setterOutput, ids)
+    var entries = root.currentInputEntries()
+    var live = root.liveNodeEntries()
+    var settle = Model.settleEntries(entries, root.book, live)
+    // Only a real audio input can be a real failure. An id whose node has gone
+    // is dropped from the record instead of being reported or retried (M3).
+    var failed = Model.failedLiveIds(ids, result, settle)
     var next = Model.applyMuteResults(root.sourceStates, root.untypedNames(ids),
       ids, muted, result)
     if (next !== root.sourceStates) root.sourceStates = next
-    if (result.failed.length === 0) {
+    // Per id, never all or nothing: confirmed and vanished ids leave the
+    // record, failed live ids stay so the next close tries again. Liveness is
+    // node based, not the shrunken listing.
+    if (muted) root.book = Model.bookAfterMute(root.book, live, ids, result, wasParked)
+    else root.book = Model.bookAfterUnmute(root.book, live)
+    // The toggle-on open has run: lift the hotplug guard, then open anything
+    // that appeared while it was running.
+    var wasReady = root.book.ready
+    if (root.mode === "toggle" && root.toggleOn) {
+      root.book = Model.bookMarkReady(root.book)
+      if (wasReady !== true) root.hotplugOpen()
+    }
+    if (failed.length === 0) {
       if (muted) {
         root.enforceAttempt = 0
         enforceRetryTimer.stop()
@@ -1393,13 +1437,14 @@ Item {
     }
     root.lastError = "wpctl could not change the microphone"
     var detail = String(root.setterError || root.setterOutput || "").replace(/\s+/g, " ").trim()
-    console.warn("HoldMic: " + root.lastError + " (failed ids " + result.failed.join(",") + ")"
+    console.warn("HoldMic: " + root.lastError + " (failed ids " + failed.join(",") + ")"
       + (exitCode !== 0 ? ", exit " + exitCode : "") + (detail ? ": " + detail : ""))
     // Schedule the one retry before finishAction can start the next action.
-    if (!wasRetry && result.failed.length > 0
-        && root.intentCurrent(generation)) {
-      root.retryIds = result.failed.slice()
+    if (!wasRetry && failed.length > 0 && root.intentCurrent(generation)) {
+      root.retryIds = failed.slice()
       root.retryMuted = muted
+      root.retryForce = wasForced
+      root.retryPark = wasParked
       root.retrySound = sound
       root.retryGeneration = generation
       setterRetryTimer.restart()
@@ -1475,6 +1520,8 @@ Item {
         ids: root.retryIds,
         muted: root.retryMuted,
         retry: true,
+        force: root.retryForce,
+        park: root.retryPark,
         sound: root.retrySound
       })
     }
@@ -1633,7 +1680,13 @@ Item {
 
   function refreshSourceStates() {
     if (root.tearingDown) return
-    root.listSources(function() {})
+    root.listSources(function() {
+      // The listing is the membership source: a source it has just learned
+      // about can be opened by the toggle or muted by idle enforcement now,
+      // not only on the next event.
+      root.hotplugOpen()
+      root.enforceIdle()
+    })
   }
 
   Process {
@@ -1848,7 +1901,7 @@ Item {
 
   // Toggle: each press flips the target inputs. The state is set before the
   // action is queued so every later check sees the state it acts on; the
-  // action itself re-checks that state and the generation after listing.
+  // action itself re-checks that state and the generation before it runs.
   function togglePress() {
     root.orphanUpAt = 0
     releaseTimer.stop()
@@ -1863,6 +1916,15 @@ Item {
     root.bumpIntent()
     var on = Model.toggleNext(root.toggleOn)
     root.toggleOn = on
+    // The default at the press is the one a later default change calls the
+    // former default.
+    root.noteCurrentDefault()
+    if (on) {
+      // Snapshot now so the hotplug guard closes at once and a mute in the gap
+      // is not reopened by a device event (L8). The open re-takes the snapshot
+      // after a fresh listing.
+      root.book = Model.bookTogglePress(root.book, root.currentInputEntries())
+    }
     root.enqueue({ kind: "toggle", on: on, sound: "toggle" })
     return "ok"
   }
@@ -1939,27 +2001,17 @@ Item {
     if (root.config.chord !== "") unbindTeardown.push(root.config.chord)
     var unbindScript = Model.unbindScript(unbindTeardown)
     if (unbindScript !== "") Quickshell.execDetached(["hyprctl", "eval", unbindScript])
-    // Teardown only touches the mic if the service was managing it, and only
-    // within the chosen target (N-M4).
+    // Teardown only touches the mic if the service was managing it, and uses
+    // the same close plan as Toggle off and a release (N-M4).
     if (root.settingsReady) {
-      var ids = []
-      if (root.muteTarget === "allInputs") {
-        ids = root.liveStoredIds(root.lastInputIds, root.lastNames)
-        for (var i = 0; i < root.deviceNodes.length; i++) {
-          var node = root.deviceNodes[i]
-          if (!node || !(node.id > 0)) continue
-          if (Model.isMonitorSourceName(node.name)) continue
-          if (node.audio || Model.isUntypedSourceNode(node)) ids.push(node.id)
-        }
-      } else {
-        ids = root.liveStoredIds(root.openedIds, root.openedNames)
-      }
-      var current = root.defaultSource
-      if (current && current.id > 0) ids.push(current.id)
-      ids = Model.unionIds(ids, [])
-      var mute = Model.muteScript(ids, true)
+      var mute = Model.muteScript(root.closePlan(), true)
       if (mute !== "") root.execTeardownMute(mute)
     }
+    // The teardown mute has been issued for everything opened; nothing will be
+    // reopened afterwards.
+    root.book = Model.emptyBook()
+    root.knownDefaultId = 0
+    root.knownDefaultName = ""
     root.boundChord = ""
   }
 }

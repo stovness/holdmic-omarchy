@@ -361,6 +361,499 @@ function toggleOpenNeeded(mode, toggleOn) {
   return mode === "toggle" && toggleOn === true
 }
 
+// ---- audio inputs and the toggle session --------------------------------
+//
+// One list of real audio inputs and one book of what a toggle session knows
+// and has opened. The service makes no bookkeeping decisions of its own: the
+// same functions decide the hotplug filter, the default-change actions, what
+// a close mutes, and which ids a wpctl result keeps or drops. tests/mute-
+// model.sh drives these through a fake device table.
+
+// A real audio input. Membership comes from the pactl listing, which sees
+// every source on the real shell; a PipeWire node that is not the default can
+// expose no audio object and no usable type, so a node-only list collapses to
+// the default. Typed nodes and untyped Audio/Source nodes are added as well,
+// and the default is always included. Monitors are never inputs. The listing
+// supplies the mute state for sources Quickshell cannot type; a typed node's
+// live audio.muted wins, and the default uses the shell's own read.
+function audioInputs(sources, nodes, defaultNode, defaultMuted) {
+  var out = []
+  var seenIds = []
+  var nodeList = Array.isArray(nodes) ? nodes : []
+  var byName = {}
+  var defId = defaultNode ? Number(defaultNode.id) : 0
+  for (var i = 0; i < nodeList.length; i++) {
+    var node = nodeList[i]
+    if (!node) continue
+    var nodeName = String(node.name || "")
+    if (nodeName !== "") byName[nodeName] = node
+  }
+  function add(id, name, muted) {
+    var num = Number(id)
+    if (!(num > 0) || Math.floor(num) !== num || seenIds.indexOf(num) !== -1) return
+    if (isMonitorSourceName(name)) return
+    seenIds.push(num)
+    out.push({ id: num, name: String(name || ""), muted: muted === true })
+  }
+  // The listing is the membership source: every non-monitor source it names
+  // and we can address by node id.
+  var list = Array.isArray(sources) ? sources : []
+  for (var s = 0; s < list.length; s++) {
+    var source = list[s]
+    if (!source || source.monitor || !source.name) continue
+    var name = String(source.name)
+    if (isMonitorSourceName(name)) continue
+    var node = byName[name]
+    if (!node || !(Number(node.id) > 0)) continue
+    var muted = Number(node.id) === defId ? defaultMuted === true
+      : (node.audio ? node.audio.muted === true : source.muted === true)
+    add(node.id, name, muted)
+  }
+  // Nodes Quickshell does describe as audio sources are inputs too, even when
+  // the listing has not caught up yet.
+  for (var n = 0; n < nodeList.length; n++) {
+    var typed = nodeList[n]
+    if (!typed || !(Number(typed.id) > 0)) continue
+    if (typed.isStream || typed.isSink) continue
+    if (!typed.audio && !isUntypedSourceNode(typed)) continue
+    var typedName = String(typed.name || "")
+    var typedMuted = Number(typed.id) === defId ? defaultMuted === true
+      : (typed.audio ? typed.audio.muted === true : false)
+    add(typed.id, typedName, typedMuted)
+  }
+  if (defId > 0)
+    add(defId, defaultNode.name || "", defaultMuted === true)
+  return out
+}
+
+// Every node that can be addressed by id and name, monitors out. This is not
+// the input list: it answers only "does the opened id still belong to the node
+// it was recorded as", so a listing that shrank can never turn a live opened
+// input into an unmuted one.
+function liveNodes(nodes, defaultNode) {
+  var out = []
+  var seen = []
+  var list = Array.isArray(nodes) ? nodes : []
+  function add(id, name) {
+    var num = Number(id)
+    if (!(num > 0) || Math.floor(num) !== num || seen.indexOf(num) !== -1) return
+    var text = String(name || "")
+    if (isMonitorSourceName(text)) return
+    seen.push(num)
+    out.push({ id: num, name: text })
+  }
+  for (var i = 0; i < list.length; i++) {
+    var node = list[i]
+    if (!node || node.isStream || node.isSink) continue
+    add(node.id, node.name)
+  }
+  if (defaultNode && Number(defaultNode.id) > 0)
+    add(defaultNode.id, defaultNode.name)
+  return out
+}
+
+// The valid ids of an input list, in order.
+function inputIds(entries) {
+  var ids = []
+  var list = Array.isArray(entries) ? entries : []
+  for (var i = 0; i < list.length; i++)
+    if (list[i]) ids.push(list[i].id)
+  return unionIds(ids, [])
+}
+
+function liveEntry(entries, id) {
+  var wanted = Number(id)
+  var list = Array.isArray(entries) ? entries : []
+  if (!(wanted > 0)) return null
+  for (var i = 0; i < list.length; i++)
+    if (list[i] && Number(list[i].id) === wanted) return list[i]
+  return null
+}
+
+// An id still belongs to the node it was recorded as: same id and same name.
+function entryLive(entries, id, name) {
+  var entry = liveEntry(entries, id)
+  if (!entry) return false
+  return String(entry.name || "") === String(name || "")
+}
+
+// What existed at the toggle press: ids and stable node names. A reconnect
+// with a new id keeps its name, so it is still the same input.
+function identityOf(entries) {
+  var ids = inputIds(entries)
+  var names = []
+  var list = Array.isArray(entries) ? entries : []
+  for (var i = 0; i < list.length; i++) {
+    var name = String(list[i] && list[i].name || "")
+    if (name !== "" && names.indexOf(name) === -1) names.push(name)
+  }
+  return { ids: ids, names: names }
+}
+
+function identityMerge(knownIds, knownNames, entries) {
+  var ids = unionIds(knownIds, inputIds(entries))
+  var names = []
+  var old = Array.isArray(knownNames) ? knownNames : []
+  for (var i = 0; i < old.length; i++) {
+    var oldName = String(old[i] || "")
+    if (oldName !== "" && names.indexOf(oldName) === -1) names.push(oldName)
+  }
+  var list = Array.isArray(entries) ? entries : []
+  for (var n = 0; n < list.length; n++) {
+    var name = String(list[n] && list[n].name || "")
+    if (name !== "" && names.indexOf(name) === -1) names.push(name)
+  }
+  return { ids: ids, names: names }
+}
+
+function inputKnown(knownIds, knownNames, entry) {
+  if (!entry) return false
+  var ids = Array.isArray(knownIds) ? knownIds : []
+  if (ids.indexOf(Number(entry.id)) !== -1) return true
+  var name = String(entry.name || "")
+  if (name === "") return false
+  var names = Array.isArray(knownNames) ? knownNames : []
+  return names.indexOf(name) !== -1
+}
+
+function freshInputs(knownIds, knownNames, entries) {
+  var out = []
+  var list = Array.isArray(entries) ? entries : []
+  for (var i = 0; i < list.length; i++)
+    if (!inputKnown(knownIds, knownNames, list[i])) out.push(list[i])
+  return out
+}
+
+// The book a toggle session keeps. Empty is also the safe state: no known
+// inputs, nothing opened, and the hotplug guard open. parkedNames are mics
+// HoldMic muted as a former default, waiting to be the default again.
+// lostOpenedNames are opened mics whose node went away, waiting to reconnect.
+function emptyBook() {
+  return {
+    knownIds: [],
+    knownNames: [],
+    openedIds: [],
+    openedNames: {},
+    parkedNames: [],
+    lostOpenedNames: [],
+    ready: true
+  }
+}
+
+function copyNameMap(names) {
+  var out = {}
+  if (names && typeof names === "object")
+    for (var key in names) out[key] = names[key]
+  return out
+}
+
+function copyList(list) {
+  var out = []
+  if (Array.isArray(list))
+    for (var i = 0; i < list.length; i++) {
+      var value = String(list[i] || "")
+      if (value !== "" && out.indexOf(value) === -1) out.push(value)
+    }
+  return out
+}
+
+function withoutName(list, name) {
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (String(list[i]) !== String(name)) out.push(list[i])
+  return out
+}
+
+function bookWith(book, knownIds, knownNames, openedIds, openedNames, ready,
+    parkedNames, lostOpenedNames) {
+  return {
+    knownIds: knownIds,
+    knownNames: knownNames,
+    openedIds: openedIds,
+    openedNames: openedNames,
+    parkedNames: parkedNames,
+    lostOpenedNames: lostOpenedNames,
+    ready: ready
+  }
+}
+
+// Ids to open at a press: every input, or just the default.
+function toggleOpenIds(entries, target, defaultId) {
+  if (target === "defaultInput") return unionIds([defaultId], [])
+  return inputIds(entries)
+}
+
+// Record an unmute decision. The name is kept with the id so a later close can
+// prove the id still belongs to that node.
+function bookOpen(book, entries, ids) {
+  var opened = unionIds(book.openedIds, ids)
+  var names = copyNameMap(book.openedNames)
+  var wanted = unionIds(ids, [])
+  for (var i = 0; i < wanted.length; i++) {
+    var entry = liveEntry(entries, wanted[i])
+    if (entry) names[wanted[i]] = String(entry.name || "")
+  }
+  return bookWith(book, book.knownIds, book.knownNames, opened, names, book.ready,
+    book.parkedNames, book.lostOpenedNames)
+}
+
+// Park the opened record to the ids whose node is still the same live node.
+// Liveness is node based, not membership based: a narrower listing must never
+// make a close forget something HoldMic opened. A name whose node went is kept
+// so a reconnect with a new id is recorded again (L2).
+function bookPrune(book, live) {
+  var ids = []
+  var names = {}
+  var lost = copyList(book.lostOpenedNames)
+  for (var i = 0; i < book.openedIds.length; i++) {
+    var id = book.openedIds[i]
+    var name = book.openedNames[id]
+    if (!entryLive(live, id, name)) {
+      if (name !== "" && lost.indexOf(name) === -1) lost.push(name)
+      continue
+    }
+    ids.push(id)
+    names[id] = name
+  }
+  return bookWith(book, book.knownIds, book.knownNames,
+    unionIds(ids, []), names, book.ready, book.parkedNames, lost)
+}
+
+// An opened input that went away and came back with a new id: record it under
+// the new id without unmuting it, so the next close still mutes it (L2). Its
+// name leaves lostOpenedNames once a matching entry is back.
+function bookAdoptLost(book, entries) {
+  var lost = copyList(book.lostOpenedNames)
+  var ids = []
+  var list = Array.isArray(entries) ? entries : []
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry) continue
+    var name = String(entry.name || "")
+    if (name === "" || lost.indexOf(name) === -1) continue
+    var id = Number(entry.id)
+    if (!(id > 0)) continue
+    // PipeWire reuses object ids, so an id says nothing about whether this is
+    // the same node that went away: the reconnected mic often gets its old id
+    // back. A name is adopted only while this entry is live and not already
+    // opened; a stale name cannot leak into a later session because the press
+    // clears lostOpenedNames.
+    if (book.openedIds.indexOf(id) === -1) ids.push(id)
+    lost = withoutName(lost, name)
+  }
+  var next = book
+  if (ids.length > 0) next = bookOpen(next, entries, ids)
+  return bookWith(next, next.knownIds, next.knownNames, next.openedIds,
+    next.openedNames, next.ready, next.parkedNames, lost)
+}
+
+// A toggle press snapshots the inputs that exist now and closes the hotplug
+// guard until the open has run. The opened record is kept until a mute
+// confirms, never reset here. A new press forgets what it parked.
+function bookTogglePress(book, entries) {
+  var ident = identityOf(entries)
+  return bookWith(book, ident.ids, ident.names,
+    unionIds(book.openedIds, []), copyNameMap(book.openedNames), false,
+    [], [])
+}
+
+function bookMarkReady(book) {
+  if (book.ready === true) return book
+  return bookWith(book, book.knownIds, book.knownNames,
+    book.openedIds, book.openedNames, true, book.parkedNames,
+    book.lostOpenedNames)
+}
+
+// A device change while toggle is on: the snapshot grows by every input that
+// is seen, whatever the target, and a genuinely new input is opened only when
+// every input is a target. While the toggle-on open is still running the book
+// is left alone, so a device that appears in that window is opened after it.
+function bookAfterDevice(book, entries, live, mode, toggleOn, target) {
+  var still = { book: book, openIds: [] }
+  if (!toggleOpenNeeded(mode, toggleOn) || book.ready !== true) return still
+  var next = bookAdoptLost(bookPrune(book, live), entries)
+  var fresh = freshInputs(next.knownIds, next.knownNames, entries)
+  var ident = identityMerge(next.knownIds, next.knownNames, entries)
+  next = bookWith(next, ident.ids, ident.names,
+    next.openedIds, next.openedNames, true, next.parkedNames,
+    next.lostOpenedNames)
+  var open = target === "allInputs" ? inputIds(fresh) : []
+  if (open.length > 0) next = bookOpen(next, entries, open)
+  return { book: next, openIds: open }
+}
+
+// A default-source change while toggle is on. With every input as target it is
+// an ordinary device change. With the default as target the former default is
+// muted (it is not the target any more) and stays in the record until that
+// mute confirms. A newly appeared device that becomes the target follows the
+// toggle and opens (rule 3); a device that was already known keeps its mute,
+// unless HoldMic itself parked it with a forced mute, in which case the way
+// back reopens it (L1).
+function bookAfterDefault(book, entries, live, oldId, oldName, newId, mode, toggleOn, target) {
+  var still = { book: book, openIds: [], muteIds: [], parkMute: false }
+  var newNum = Number(newId)
+  if (!(isFinite(newNum) && newNum > 0 && Math.floor(newNum) === newNum)) return still
+  if (!toggleOpenNeeded(mode, toggleOn) || book.ready !== true) return still
+  var next = bookAdoptLost(bookPrune(book, live), entries)
+  var knownIds = next.knownIds
+  var knownNames = next.knownNames
+  var fresh = freshInputs(knownIds, knownNames, entries)
+  var ident = identityMerge(knownIds, knownNames, entries)
+  next = bookWith(next, ident.ids, ident.names,
+    next.openedIds, next.openedNames, true, next.parkedNames,
+    next.lostOpenedNames)
+  var open = []
+  var mute = []
+  var parkMute = false
+  if (target === "defaultInput") {
+    var entry = liveEntry(entries, newNum) || { id: newNum, name: "" }
+    var entryName = String(entry.name || "")
+    var wasKnown = inputKnown(knownIds, knownNames, entry)
+    var isParked = entryName !== "" && next.parkedNames.indexOf(entryName) !== -1
+    if (isParked) {
+      // A former default HoldMic muted comes back when it is the target
+      // again, even if a lost/reconnected record already holds its new id.
+      open = [newNum]
+      next = bookWith(next, next.knownIds, next.knownNames,
+        next.openedIds, next.openedNames, next.ready,
+        withoutName(next.parkedNames, entryName), next.lostOpenedNames)
+    } else if (next.openedIds.indexOf(newNum) === -1) {
+      if (wasKnown !== true) {
+        // A newly appeared device that becomes the target follows the toggle.
+        open = [newNum]
+      } else if (entry.muted !== true) {
+        // An input that already existed keeps its own mute; when it is live it
+        // joins the record so a later close still covers it.
+        next = bookOpen(next, entries, [newNum])
+      }
+    }
+    if (open.length > 0) next = bookOpen(next, entries, open)
+    var oldNum = Number(oldId)
+    if (oldNum > 0 && oldNum !== newNum && entryLive(live, oldNum, oldName)) {
+      mute = [oldNum]
+      // Park only a former default that HoldMic actually took live. One that
+      // was already muted outside must stay muted on the way back.
+      var oldEntry = liveEntry(entries, oldNum)
+      parkMute = oldEntry !== null && oldEntry.muted !== true
+    }
+  } else {
+    open = inputIds(fresh)
+    if (open.length > 0) next = bookOpen(next, entries, open)
+  }
+  return { book: next, openIds: open, muteIds: mute, parkMute: parkMute }
+}
+
+// The one close: every live input when all inputs are the target, otherwise
+// the default plus every id the session still has open. The record is pruned
+// to ids that are still the same live node first, so a vanished id can never
+// reach wpctl (and never hit a reused id later).
+function bookClose(book, entries, live, target, defaultId) {
+  var next = bookPrune(book, live)
+  var ids = target === "defaultInput" ? unionIds([defaultId], []) : inputIds(entries)
+  return { book: next, ids: unionIds(ids, next.openedIds) }
+}
+
+// A mute result, per id: a confirmed id leaves the record, a vanished one
+// leaves too, and a failed id that is still live stays so the next close tries
+// again. One failure does not throw away the rest. A confirmed forced mute
+// parks its name: HoldMic muted that former default, so the way back opens it
+// (L1).
+function bookAfterMute(book, live, ids, result, park) {
+  var wanted = unionIds(ids, [])
+  var ok = result && Array.isArray(result.ok) ? result.ok : []
+  var nextIds = []
+  var names = {}
+  var lost = copyList(book.lostOpenedNames)
+  var parked = copyList(book.parkedNames)
+  for (var i = 0; i < book.openedIds.length; i++) {
+    var id = book.openedIds[i]
+    var name = book.openedNames[id]
+    var confirmed = wanted.indexOf(id) !== -1 && ok.indexOf(id) !== -1
+    if (confirmed) {
+      if (park === true && name !== "" && parked.indexOf(name) === -1)
+        parked.push(name)
+      continue
+    }
+    if (!entryLive(live, id, name)) {
+      if (name !== "" && lost.indexOf(name) === -1) lost.push(name)
+      continue
+    }
+    nextIds.push(id)
+    names[id] = name
+  }
+  if (park === true) {
+    for (var n = 0; n < wanted.length; n++) {
+      var mutedId = wanted[n]
+      if (ok.indexOf(mutedId) === -1) continue
+      var parkedName = String(book.openedNames[mutedId] || "")
+      if (parkedName === "") {
+        var entry = liveEntry(live, mutedId)
+        parkedName = entry ? String(entry.name || "") : ""
+      }
+      if (parkedName !== "" && parked.indexOf(parkedName) === -1)
+        parked.push(parkedName)
+    }
+  }
+  return bookWith(book, book.knownIds, book.knownNames,
+    unionIds(nextIds, []), names, book.ready, parked, lost)
+}
+
+// An unmute result never drops a live id: a failed open is still something a
+// close must mute. Only ids whose node has gone are pruned.
+function bookAfterUnmute(book, live) {
+  return bookPrune(book, live)
+}
+
+// Membership plus opened ids that are still live nodes. A mute failure on a
+// source the listing has not caught up with still counts as a real input.
+function settleEntries(entries, book, live) {
+  var out = []
+  var seen = []
+  var list = Array.isArray(entries) ? entries : []
+  for (var i = 0; i < list.length; i++) {
+    if (!list[i]) continue
+    var id = Number(list[i].id)
+    if (!(id > 0) || seen.indexOf(id) !== -1) continue
+    seen.push(id)
+    out.push(list[i])
+  }
+  for (var n = 0; n < book.openedIds.length; n++) {
+    var openedId = book.openedIds[n]
+    var openedName = book.openedNames[openedId]
+    if (seen.indexOf(openedId) !== -1) continue
+    if (!entryLive(live, openedId, openedName)) continue
+    seen.push(openedId)
+    out.push({ id: openedId, name: openedName })
+  }
+  return out
+}
+
+// Failed ids that are still real audio inputs. A vanished id is not a failure
+// the user should hear about or a retry should chase.
+function failedLiveIds(ids, result, entries) {
+  var failed = result && Array.isArray(result.failed) ? result.failed : []
+  var out = []
+  for (var i = 0; i < failed.length; i++)
+    if (liveEntry(entries, failed[i])) out.push(failed[i])
+  return unionIds(out, [])
+}
+
+function withoutIds(ids, remove) {
+  var list = unionIds(ids, [])
+  var drop = unionIds(remove, [])
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (drop.indexOf(list[i]) === -1) out.push(list[i])
+  return out
+}
+
+// A forced former-default mute must not land on the input that is the default
+// again by the time it runs (a flap A to B to A).
+function forceMuteIds(ids, currentDefaultId, toggleOn) {
+  if (toggleOn !== true) return unionIds(ids, [])
+  return withoutIds(ids, [currentDefaultId])
+}
+
 function modeLabel(mode) {
   return mode === "toggle" ? "Toggle" : "Push to talk"
 }
@@ -1047,6 +1540,28 @@ if (typeof module !== "undefined") {
     toggleNext: toggleNext,
     toggleActionValid: toggleActionValid,
     toggleOpenNeeded: toggleOpenNeeded,
+    audioInputs: audioInputs,
+    liveNodes: liveNodes,
+    inputIds: inputIds,
+    identityOf: identityOf,
+    identityMerge: identityMerge,
+    inputKnown: inputKnown,
+    freshInputs: freshInputs,
+    emptyBook: emptyBook,
+    toggleOpenIds: toggleOpenIds,
+    bookOpen: bookOpen,
+    bookPrune: bookPrune,
+    bookTogglePress: bookTogglePress,
+    bookMarkReady: bookMarkReady,
+    bookAfterDevice: bookAfterDevice,
+    bookAfterDefault: bookAfterDefault,
+    bookClose: bookClose,
+    bookAfterMute: bookAfterMute,
+    bookAfterUnmute: bookAfterUnmute,
+    settleEntries: settleEntries,
+    failedLiveIds: failedLiveIds,
+    withoutIds: withoutIds,
+    forceMuteIds: forceMuteIds,
     releaseMutes: releaseMutes,
     modeLabel: modeLabel,
     displayState: displayState,

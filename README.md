@@ -31,6 +31,11 @@ plugin, and `--enable` puts it on the bar in one step.
   red dot means the push-to-talk key could not be registered; left click still
   opens the card.
 
+In Toggle mode a mic that appears while the toggle is on follows it and opens;
+a mic that was already there keeps its own mute, including one you set
+yourself. Switching the default input while toggled on mutes the previous
+default instead of leaving it live.
+
 The tooltip says state and key, for example `Push to talk` over
 `Muted · hold Mouse 5 to talk`.
 
