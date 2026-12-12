@@ -1,7 +1,7 @@
 # HoldMic for Omarchy
 
-Push-to-talk for your microphone, in the Omarchy bar. Pure QML: no background
-binary, no packages, no group changes, no downloads.
+Push-to-talk or toggle for your microphone, in the Omarchy bar. Pure QML: no
+background binary, no packages, no group changes, no downloads.
 
 ```sh
 omarchy plugin add https://github.com/stovness/holdmic-omarchy --enable
@@ -13,13 +13,19 @@ plugin, and `--enable` puts it on the bar in one step.
 
 ## Using it
 
-- **Left click** opens a small card to set the push-to-talk key, the mute
-  target and the release delay. Right click does nothing.
+- **Left click** opens a small card to set the mode, the key, the mute target,
+  the sounds and the release delay. Right click does nothing.
 - Click the shortcut row, then press a key or a mouse side button. Esc cancels.
   The chord is saved into `shell.json` and bound at once. If another Hyprland
   bind already uses it, the row says so and nothing is saved.
 - Hold the key to talk. The microphone is open only while held (plus any release
-  delay), and muted otherwise, never from a click on the icon.
+  delay), and muted otherwise, never from a click on the icon. Or set the card's
+  mode to Toggle and each press flips the microphone live/muted instead.
+- The card can also play a short sound when the microphone opens and another
+  when it closes, picked from Click, Blip, Chime, Pop and Beep, with its own
+  volume. Picking one plays it once. Both are off by default, and they play only
+  when you press the key, not when HoldMic re-mutes something on its own. Sounds
+  go through `pw-play`, which comes with PipeWire.
 - The icon is a dimmed mic-off while muted, an accent mic in a soft pill while
   it is open, with a thin level line under it while it hears something. A small
   red dot means the push-to-talk key could not be registered; left click still
@@ -35,11 +41,15 @@ after enablement. Default: **mouse:276** (the second side button, "Mouse 5").
 
 | Setting     | Default       | Meaning |
 |-------------|---------------|---------|
+| `mode`      | `pushToTalk`  | `pushToTalk` or `toggle`. Both use the same key. |
 | `key`       | `mouse:276`   | Key or mouse button. Mouse buttons are `mouse:272` (left) through `mouse:276`. Any Hyprland keysym works too, e.g. `F9` or `XF86AudioMicMute`. |
 | `modifiers` | empty         | `SUPER`, `ALT`, `CTRL`, `SHIFT`, alone or combined with `+`. |
 | `muteTarget`| `allInputs`   | `allInputs` or `defaultInput`. |
 | `consumeKey`| `true`        | When false, the key still reaches the focused app while it drives push-to-talk. |
 | `releaseDelayMs` | `0`      | How long the microphone stays open after the release, in milliseconds (0 to 2000). A press during the delay cancels it, so quick presses do not blip. |
+| `soundOn`   | `none`        | Sound when the microphone opens: `none`, `click`, `blip`, `chime`, `pop` or `beep`. |
+| `soundOff`  | `none`        | Sound when the microphone closes, same choices. |
+| `soundVolume` | `60`        | Sound volume, 0 to 100. |
 
 Set the key from the card's shortcut row, or inline on the widget's entry in
 `~/.config/omarchy/shell.json`, which is where the card writes it. A captured
@@ -54,7 +64,7 @@ omarchy bar set uk.stov.holdmic releaseDelayMs 250
 ```
 
 The microphone is kept muted whenever the key is not held and no release delay
-is pending. If something unmutes a target input from outside, or a new input
+is pending, and in toggle mode whenever it is toggled off. If something unmutes a target input from outside, or a new input
 appears, HoldMic notices (PipeWire mute changes and `pactl subscribe` source
 events, coalesced briefly), mutes it again, confirms the change and retries
 with backoff if the command fails. The source subscription keeps retrying with
@@ -64,10 +74,10 @@ that keeps being unmuted gets a warning in the journal and its own growing
 backoff, so a newly appeared input is still muted while another one is held
 back; it stays shown live, so the widget never lies about it.
 
-Old configs that still carry `mode` or `toggleKey` load as push-to-talk and
-ignore those keys; the next save drops them. A HoldMic-signed toggle-key bind
-left by an older build is unbound on first load and the key dropped; a user
-bind on the same chord is left alone.
+Old configs that still carry `toggleKey` are cleaned up on first load: a
+HoldMic-signed bind on it is unbound and the key dropped, while a user bind on
+the same chord is left alone. An old `mode` value that is neither `pushToTalk`
+nor `toggle` (for example `pushToMute`) loads as push to talk.
 
 Re-registration follows a Hyprland config reload and any settings change; the
 old key is unbound first, and disabling or removing the plugin unbinds

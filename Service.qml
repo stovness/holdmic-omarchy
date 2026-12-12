@@ -38,6 +38,7 @@ Item {
   // service does not fall back to the defaults and mute with no widget.
   property var config: Model.normalize({})
   property bool entryReady: false
+  readonly property string mode: config.mode
   readonly property string muteTarget: config.muteTarget
   readonly property bool consumeKey: config.consumeKey
   readonly property int releaseDelayMs: config.releaseDelayMs
@@ -63,6 +64,16 @@ Item {
   // ---- state --------------------------------------------------------------
 
   property bool held: false
+  // Toggle mode: true while the key has been pressed an odd number of times.
+  // It starts, and always ends, false (muted); a settings change, a mode or
+  // key change, a Hyprland reload and teardown all clear it.
+  property bool toggleOn: false
+  // Push-to-talk: a release that is still being honoured. True through the
+  // release delay and until the release mute is confirmed (or has failed), so
+  // the widget can keep saying HELD while the microphone really is open.
+  property bool releasePending: false
+  readonly property bool releasing: root.releasePending && !root.held
+    && root.mode !== "toggle" && !root.tearingDown
   // False when the key could not be registered, so the widget can say why.
   property bool bindsOk: true
   property string bindError: ""
@@ -108,6 +119,9 @@ Item {
   property bool tearingDown: false
   property real releaseDeadline: 0
   property int releaseGeneration: 0
+  // "release" while the mute that follows a release may still sound. Cleared
+  // by a settings change, a new press and teardown.
+  property string releaseSound: ""
   property int retryGeneration: 0
   property int setterGeneration: 0
 
@@ -229,18 +243,18 @@ Item {
       // The widget is gone; mute safely before the binds disappear (N-L1).
       root.bumpIntent()
       root.held = false
+      root.toggleOn = false
       releaseTimer.stop()
+      root.releaseSound = ""
       root.requestReleaseMute()
       root.unbindNow()
       return
     }
-    var key = Model.settingsKey(entry)
-    var wasReady = root.entryReady
-    root.entryReady = true
-    root.settingsReady = true
-    if (!wasReady) {
+    if (!root.entryReady) {
+      root.entryReady = true
+      root.settingsReady = true
       root.config = Model.normalize(entry)
-      root.appliedSettingsKey = key
+      root.appliedSettingsKey = Model.settingsKey(entry)
       // L-B: a toggle-key bind from an older build is unbound only when the
       // binds list shows a HoldMic bind on it, then the key is dropped.
       root.legacyToggleChord = Model.legacyToggleChord(entry)
@@ -251,7 +265,25 @@ Item {
       root.enforceIdle()
       return
     }
-    if (key === root.appliedSettingsKey) return
+    root.applyEntry(entry)
+  }
+
+  // One settings path, used by the barConfig handler above and by the widget.
+  // The shell only refreshes a service's barConfig in syncPluginApis(), not
+  // when updateEntryInline() persists shell.json, so a card click reaches the
+  // service here first. The settings key folds the equivalent re-emissions
+  // that follow (the config storm).
+  function applyEntry(entry) {
+    if (root.tearingDown || !root.settingsReady) return
+    if (!entry || typeof entry !== "object") return
+    var key = Model.settingsKey(entry)
+    if (key === root.appliedSettingsKey) {
+      // A sound choice is not a new intent: it must not mute the microphone.
+      // Keep the service's copy current so the next transition plays it.
+      if (Model.soundKey(entry) !== Model.soundKey(root.config))
+        root.config = Model.normalize(entry)
+      return
+    }
     root.config = Model.normalize(entry)
     root.appliedSettingsKey = key
     root.handleIntentChange()
@@ -384,7 +416,8 @@ Item {
       chord: root.config.chord,
       oldChord: root.boundChord,
       unbindMore: root.pendingUnbind,
-      consumeKey: root.consumeKey
+      consumeKey: root.consumeKey,
+      mode: root.mode
     })
     if (!root.hasKey) {
       // No key set: unbind the old chord and register nothing. The card is
@@ -408,6 +441,7 @@ Item {
     bindEvalTimeout.restart()
     root.evalVerify = verify === true
     root.evalChord = root.config.chord
+    root.evalMode = root.mode
     root.evalOutput = ""
     root.evalError = ""
     evalProcess.command = ["hyprctl", "eval", script]
@@ -416,6 +450,7 @@ Item {
 
   property bool evalVerify: false
   property string evalChord: ""
+  property string evalMode: "pushToTalk"
   property string evalOutput: ""
   property string evalError: ""
 
@@ -492,10 +527,11 @@ Item {
   property int bindsExitCode: -2
 
   function bindPresent() {
-    var wanted = "HoldMic push-to-talk (press)"
+    // The chord and the description both matter: a bind left by the other
+    // mode on another chord is not proof that this registration worked (L3).
+    var wanted = root.evalMode === "toggle"
+      ? "HoldMic toggle (press)" : "HoldMic push-to-talk (press)"
     var ipc = Model.PLUGIN_ID + " pttDown"
-    // The chord must match too: a stale bind on another chord with the same
-    // description is not proof that this registration worked (L3).
     return Model.bindPresentJson(root.bindsOutput, root.evalChord, wanted, ipc)
   }
 
@@ -573,10 +609,10 @@ Item {
       root.finishBindCycle()
       return
     }
-    // Superseded by a different chord: let the queued cycle log that
+    // Superseded by a different chord or mode: let the queued cycle log that
     // one instead of this stale registration.
     if (root.bindWanted
-        && root.config.chord !== root.evalChord) {
+        && (root.config.chord !== root.evalChord || root.mode !== root.evalMode)) {
       root.rememberPending([root.evalChord])
       root.finishBindCycle()
       return
@@ -760,6 +796,8 @@ Item {
 
   // A settings or config change is a new intent. A held key would never see
   // its release, so mute now; a pending release keeps the time it had left.
+  // A toggle-on never survives: every settings change, mode switch, key
+  // change and reload ends muted.
   function handleIntentChange() {
     root.bumpIntent()
     enforceRetryTimer.stop()
@@ -770,20 +808,36 @@ Item {
     root.remuteCounts = ({})
     root.remuteWarned = ({})
     root.remuteHolds = ({})
+    var wasToggledOn = root.toggleOn
+    root.toggleOn = false
+    // A pending release belongs to the transition the old settings had; the
+    // mute it causes is not the user's release any more, so it stays silent.
+    root.releaseSound = ""
+    if (root.mode === "toggle") root.releasePending = false
     if (root.held) {
       root.held = false
+      root.releasePending = true
       root.requestReleaseMute()
     } else if (releaseTimer.running) {
       root.startRelease(Math.max(0, root.releaseDeadline - Date.now()))
+    } else if (wasToggledOn) {
+      root.enforceIdle()
     }
   }
 
   // A device appeared or went while we are idle: a new input must not be left
   // open, and it bypasses any backoff hold on another input (NB-4). A mute
-  // change on an existing input reaches the liveKey handler below.
+  // change on an existing input reaches the liveKey handler below. While
+  // toggle is on, a new input follows that state and is opened.
   property bool nodeRefreshQueued: false
-  onDeviceNodesChanged: root.scheduleIdleCheck(true)
-  onDefaultSourceChanged: root.scheduleIdleCheck(true)
+  onDeviceNodesChanged: {
+    root.scheduleIdleCheck(true)
+    root.hotplugOpen()
+  }
+  onDefaultSourceChanged: {
+    root.scheduleIdleCheck(true)
+    root.hotplugOpen()
+  }
   onDefaultKnownChanged: root.scheduleIdleCheck()
   // Any change in the set of live target ids, even while the target stays
   // live, re-arms the strict idle check (L2). A change to fully muted needs
@@ -872,12 +926,24 @@ Item {
     return until > Date.now()
   }
 
+  // While toggle is on, a hotplugged input follows the current state: it is
+  // opened, once, and not enforced again (an outside mute is left alone).
+  function hotplugOpen() {
+    if (root.tearingDown || !root.settingsReady) return
+    if (!Model.toggleOpenNeeded(root.mode, root.toggleOn)) return
+    for (var i = 0; i < root.actionQueue.length; i++)
+      if (root.actionQueue[i].kind === "open") return
+    root.enqueue({ kind: "open" })
+  }
+
   function enforceIdle(retry) {
     if (root.tearingDown || !root.settingsReady) return
     if (retry !== true) root.enforceAttempt = 0
-    // Strict idle: muted whenever the key is not held and no release delay
-    // is pending. A live target input (from outside or hotplug) needs a mute.
-    if (!Model.idleMuteNeeded(root.held, releaseTimer.running, root.targetMuted)) return
+    // Strict idle: muted whenever push-to-talk is not held and no release
+    // delay is pending, or whenever toggle is off. A live target input (from
+    // outside or hotplug) needs a mute.
+    if (!Model.idleMuteNeeded(root.mode, root.toggleOn, root.held,
+        releaseTimer.running, root.targetMuted)) return
     if (root.enforceQueued) return
     root.enforceQueued = true
     root.enqueue({ kind: "enforce" })
@@ -901,13 +967,10 @@ Item {
   // untyped sources' published state without another listing.
   property var entryNames: ({})
 
-  function requestMute() {
-    root.enqueue({ kind: "mute" })
-  }
-
   // Push-to-talk held: open every input, not just the ones this plugin muted.
+  // The press is the transition the open sound belongs to.
   function requestOpen() {
-    root.enqueue({ kind: "open" })
+    root.enqueue({ kind: "open", sound: "press" })
   }
 
   function bumpIntent() {
@@ -915,9 +978,11 @@ Item {
   }
 
   // A pure rebind replaces the release half; a held push-to-talk key must be
-  // muted first (N-L8).
+  // muted first (N-L8). A toggle-on must not survive a rebind either, since
+  // the bind it belongs to is about to be replaced.
   function rebindIntent() {
     if (root.held) root.handleIntentChange()
+    else if (root.toggleOn) root.handleIntentChange()
   }
 
   function intentCurrent(generation) {
@@ -925,8 +990,15 @@ Item {
   }
 
   function safeMuteAction(action) {
-    return Model.safeMuteAction(root.held, releaseTimer.running,
-      action.kind, action.muted === true)
+    return Model.safeMuteAction(root.mode, root.toggleOn, root.held,
+      releaseTimer.running, action.kind, action.muted === true)
+  }
+
+  // A queued toggle action must still be the current intent and match the
+  // state it was created for. This is re-checked after the listing too.
+  function toggleActionCurrent(action) {
+    return Model.toggleActionValid(root.mode, root.toggleOn, action.on === true,
+      action.generation, root.intentGeneration, root.tearingDown)
   }
 
   function enqueue(action) {
@@ -939,6 +1011,15 @@ Item {
   function runQueue() {
     if (root.tearingDown || root.busy || root.actionQueue.length === 0) return
     var action = root.actionQueue.shift()
+    if (action.kind === "toggle") {
+      if (!root.toggleActionCurrent(action)) {
+        root.finishAction()
+        return
+      }
+      root.busy = true
+      root.applyToggle(action)
+      return
+    }
     if (!root.intentCurrent(action.generation)) {
       // A stale safe-state mute is still the right outcome: push-to-talk is
       // idle, so let it run rather than lose the mute to an unrelated bump.
@@ -947,7 +1028,7 @@ Item {
           root.enforceQueued = false
           root.enforceIdle()
         }
-        root.runQueue()
+        root.finishAction()
         return
       }
     }
@@ -988,7 +1069,7 @@ Item {
       return
     }
     if (action.kind === "ids") {
-      root.setMute(action.ids, action.muted, action.retry === true)
+      root.setMute(action.ids, action.muted, action.retry === true, action.sound)
       return
     }
     if (root.muteTarget === "defaultInput") {
@@ -1008,13 +1089,38 @@ Item {
     if (root.tearingDown) return
     root.busy = false
     root.runQueue()
+    // The release is over once its mutes have all confirmed (or failed).
+    // Anything still live then reads LIVE, which is the honest answer.
+    if (!root.busy && root.actionQueue.length === 0) root.releasePending = false
+  }
+
+  // A toggle press is one intent: open every target while toggled on, mute
+  // every target while toggled off. The decision is re-checked after the
+  // listing, so a press that was overtaken cannot flip the state.
+  function applyToggle(action) {
+    var kind = action.on === true ? "open" : "mute"
+    if (root.muteTarget === "defaultInput") {
+      root.applyDefaultInput({
+        kind: kind, generation: action.generation, sound: action.sound
+      })
+      return
+    }
+    root.listSources(function(sources) {
+      if (!root.toggleActionCurrent(action)) {
+        root.finishAction()
+        return
+      }
+      root.applyAllInputs(sources, {
+        kind: kind, generation: action.generation, sound: action.sound
+      })
+    })
   }
 
   // The last check before a mute is issued. A released key with a delay
-  // pending owns the mute, and push-to-talk is open while held; neither may
-  // be muted by an idle action that was queued earlier.
+  // pending owns the mute, push-to-talk is open while held, and toggle is
+  // open while on; none of those may be muted by an idle action queued earlier.
   function mutedActionAllowed() {
-    return Model.muteAllowed(root.held, releaseTimer.running)
+    return Model.muteAllowed(root.mode, root.toggleOn, root.held, releaseTimer.running)
   }
 
   function applyDefaultInput(action) {
@@ -1040,7 +1146,7 @@ Item {
       ids = Model.unionIds(ids, root.liveStoredIds(root.openedIds, root.openedNames))
     root.lastInputIds = ids
     root.lastNames = root.namesForIds(ids)
-    root.setMute(ids, action.kind === "mute")
+    root.setMute(ids, action.kind === "mute", false, action.sound)
   }
 
   // [{ id, name, muted }] for every non-monitor input. pactl names them
@@ -1099,16 +1205,20 @@ Item {
   }
 
   // Push-to-talk idle: mute what is already known at once, then list for the
-  // rest. A slow pipewire-pulse no longer keeps the mic open for 3 s.
-  function requestReleaseMute() {
+  // rest. A slow pipewire-pulse no longer keeps the mic open for 3 s. The
+  // trigger is passed only by a real release, so a mute started by a settings
+  // change cannot play the off sound.
+  function requestReleaseMute(trigger) {
+    var sound = trigger === "release" ? "release" : ""
     if (root.muteTarget === "defaultInput") {
-      root.requestMute()
+      root.enqueue({ kind: "mute", sound: sound })
       return
     }
     var known = Model.unionIds(root.liveStoredIds(root.openedIds, root.openedNames),
       root.typedInputIds())
-    if (known.length > 0) root.enqueue({ kind: "ids", ids: known, muted: true, retry: false })
-    root.requestMute()
+    if (known.length > 0)
+      root.enqueue({ kind: "ids", ids: known, muted: true, retry: false, sound: sound })
+    root.enqueue({ kind: "mute", sound: sound })
   }
 
   // Idle in push-to-talk with allInputs: mute whichever target inputs are
@@ -1156,7 +1266,7 @@ Item {
       change = Model.unionIds(change, root.liveStoredIds(root.openedIds, root.openedNames))
     if (action.kind === "mute" && root.pactlLastExitCode !== 0)
       root.scheduleListRetry()
-    root.setMute(change, action.kind === "mute")
+    root.setMute(change, action.kind === "mute", false, action.sound)
   }
 
   function namesForIds(ids) {
@@ -1181,12 +1291,14 @@ Item {
     return Model.unionIds(out, [])
   }
 
-  function setMute(ids, muted, isRetry) {
-    // Every mute path converges here; drop one that is no longer allowed
+  // Every mute path converges here. The sound trigger rides along so a
+  // confirmed transition can play once it is real.
+  function setMute(ids, muted, isRetry, sound) {
+    // Drop one that is no longer allowed
     // instead of muting a held or release-pending microphone. An unmute has
     // the opposite rule: it may only run while the key is still held, so a
     // queued open or a late retry cannot reopen a released mic.
-    if (muted === false && !Model.unmuteAllowed(root.held)) {
+    if (muted === false && !Model.unmuteAllowed(root.mode, root.toggleOn, root.held)) {
       root.finishAction()
       return
     }
@@ -1200,6 +1312,7 @@ Item {
       return
     }
     root.setterGeneration = root.intentGeneration
+    root.setterSound = String(sound || "")
     root.setterIds = Array.isArray(ids) ? ids.slice() : []
     root.setterMuted = muted === true
     root.setterRetry = isRetry === true
@@ -1217,6 +1330,7 @@ Item {
   }
 
   property var setterIds: []
+  property string setterSound: ""
   property bool setterMuted: true
   property bool setterRetry: false
   property bool setterHandled: true
@@ -1227,6 +1341,7 @@ Item {
   property string setterError: ""
   property var retryIds: []
   property bool retryMuted: true
+  property string retrySound: ""
 
   // Only untyped sources are published here; a typed node's live audio.muted
   // is the truth and must not be shadowed by a copy.
@@ -1259,6 +1374,7 @@ Item {
     var muted = root.setterMuted
     var wasRetry = root.setterRetry
     var generation = root.setterGeneration
+    var sound = root.setterSound
     var result = Model.parseMuteResults(root.setterOutput, ids)
     var next = Model.applyMuteResults(root.sourceStates, root.untypedNames(ids),
       ids, muted, result)
@@ -1269,6 +1385,9 @@ Item {
         enforceRetryTimer.stop()
       }
       root.lastError = ""
+      // Play before finishAction: it clears the release flag the sound
+      // decision reads, and starts the next action.
+      root.noteConfirmedSound(muted, sound, generation)
       root.finishAction()
       return
     }
@@ -1281,11 +1400,12 @@ Item {
         && root.intentCurrent(generation)) {
       root.retryIds = result.failed.slice()
       root.retryMuted = muted
+      root.retrySound = sound
       root.retryGeneration = generation
       setterRetryTimer.restart()
     }
     // A failed idle mute keeps trying the mode's promise.
-    if (muted && !root.held && !releaseTimer.running)
+    if (muted && root.safeMuteRetryState())
       root.scheduleEnforceRetry()
     // Re-read the real states before finishing: an unconfirmed source must
     // never be left published as muted.
@@ -1293,7 +1413,7 @@ Item {
   }
 
   function safeMuteRetryState() {
-    return !root.held && !releaseTimer.running
+    return Model.muteAllowed(root.mode, root.toggleOn, root.held, releaseTimer.running)
   }
 
   // L-A: a failed listing retries at 2/4/8/16/30 s. It stays capped at 30 s
@@ -1347,13 +1467,15 @@ Item {
       // An unmute retry must not reopen after release, independent of whether
       // the generation check would still pass. A mute retry keeps the idle
       // rule.
-      if (!Model.retryAllowed(root.held, releaseTimer.running, root.retryMuted)) return
+      if (!Model.retryAllowed(root.mode, root.toggleOn, root.held,
+          releaseTimer.running, root.retryMuted)) return
       if (!root.intentCurrent(root.retryGeneration)) return
       root.enqueue({
         kind: "ids",
         ids: root.retryIds,
         muted: root.retryMuted,
-        retry: true
+        retry: true,
+        sound: root.retrySound
       })
     }
   }
@@ -1392,7 +1514,7 @@ Item {
         root.enforceIdle()
         return
       }
-      root.requestReleaseMute()
+      root.requestReleaseMute(root.releaseSound)
     }
   }
 
@@ -1562,6 +1684,120 @@ Item {
     }
   }
 
+  // ---- sounds -------------------------------------------------------------
+  //
+  // A sound is a nicety, never part of the microphone path: its own Process,
+  // not queued, and a failure only warns once. Which sound, if any, a
+  // transition plays is Model.transitionSound's decision; the token keeps one
+  // transition to one sound even when its confirmation arrives twice.
+
+  property var soundCommand: []
+  property string lastSoundToken: ""
+  property bool soundWarned: false
+  property bool soundKillExpected: false
+  property int soundWaitTicks: 0
+
+  // Called once a set of mutes (or an unmute) is confirmed.
+  function noteConfirmedSound(muted, trigger, generation) {
+    if (trigger === "") return
+    var kind = muted ? "off" : "on"
+    // The confirmed state must still be the one the intent wants: a quick tap
+    // gets no on sound, and a re-press cancels the off sound.
+    if (kind === "on" && !Model.openSoundWanted(root.mode, root.toggleOn, root.held))
+      return
+    if (kind === "off" && !Model.muteSoundWanted(root.mode, root.toggleOn, root.held))
+      return
+    var current = Model.intentValid(generation, root.intentGeneration, root.tearingDown)
+    var token = kind + ":" + generation
+    var id = Model.transitionSound({
+      trigger: trigger,
+      kind: kind,
+      current: current,
+      token: token,
+      lastToken: root.lastSoundToken,
+      soundOn: root.config.soundOn,
+      soundOff: root.config.soundOff,
+      volume: root.config.soundVolume
+    })
+    if (!current) return
+    root.lastSoundToken = token
+    if (id === "") return
+    root.playSound(id, kind)
+  }
+
+  // The card's preview: the same player at the current volume, with no effect
+  // on the transition bookkeeping.
+  function previewSound(id, kind) {
+    if (root.tearingDown) return
+    if (Model.soundVolumeValue(root.config.soundVolume, 0) <= 0) return
+    var sound = Model.soundIdValue(id, "none")
+    if (sound === "none") return
+    root.playSound(sound, kind)
+  }
+
+  function playSound(id, kind) {
+    var file = Model.soundFile(id, kind)
+    if (file === "") return
+    var volume = Model.soundVolumeFraction(root.config.soundVolume)
+    if (Number(volume) <= 0) return
+    // Qt.resolvedUrl makes this an absolute path next to the plugin, whatever
+    // the plugin was loaded from.
+    var path = Model.fileUrlToPath(String(Qt.resolvedUrl(file)))
+    if (path === "") return
+    // One sound at a time: a new one stops the one already playing.
+    if (soundPlayer.running) {
+      root.soundKillExpected = true
+      soundPlayer.running = false
+    }
+    root.soundCommand = ["timeout", "-s", "KILL", "3", "pw-play", "--volume=" + volume, path]
+    root.soundWaitTicks = 0
+    soundStart.restart()
+  }
+
+  Timer {
+    id: soundStart
+    interval: 30
+    repeat: false
+    onTriggered: {
+      if (root.tearingDown) return
+      if (soundPlayer.running) {
+        // Not gone yet. Wait a little; after a few tries kill it again rather
+        // than loop forever (the timeout would outlive us anyway).
+        root.soundWaitTicks += 1
+        if (root.soundWaitTicks <= 3) {
+          soundStart.restart()
+          return
+        }
+        root.soundKillExpected = true
+        soundPlayer.running = false
+        soundStart.restart()
+        return
+      }
+      root.soundWaitTicks = 0
+      if (!root.soundCommand || root.soundCommand.length === 0) return
+      soundPlayer.command = root.soundCommand
+      soundPlayer.running = true
+    }
+  }
+
+  // pw-play is always there on Omarchy. If it is not, or it fails, say so once
+  // and keep going: the mute never waits for this.
+  Process {
+    id: soundPlayer
+    command: ["true"]
+    environment: ({ LC_ALL: "C" })
+    running: false
+    onExited: function(exitCode) {
+      if (root.soundKillExpected) {
+        root.soundKillExpected = false
+        return
+      }
+      if (exitCode === 0 || root.tearingDown || root.soundWarned) return
+      root.soundWarned = true
+      console.warn("HoldMic: pw-play exited " + exitCode + "; mic sounds stay quiet")
+    }
+  }
+
   // ---- IPC ----------------------------------------------------------------
   //
   // ShellIpc rather than a bare IpcHandler: the shell answers it on its own
@@ -1569,7 +1805,10 @@ Item {
   // instead of starting a `qs ipc` client per press.
 
   function pttDown(_arg) {
-    if (!root.settingsReady || root.held) return ""
+    if (!root.settingsReady) return ""
+    // Toggle mode uses the same key: the press is the whole gesture.
+    if (root.mode === "toggle") return root.togglePress()
+    if (root.held) return ""
     // A tap whose release reached the shell first is already over; do not
     // open. The strict idle mute still runs so the mic cannot stay live (L1).
     if (Model.finishedTap(root.orphanUpAt, Date.now())) {
@@ -1583,12 +1822,14 @@ Item {
       root.remuteCounts = ({})
       root.remuteWarned = ({})
       root.remuteHolds = ({})
+      root.releaseSound = ""
       root.requestReleaseMute()
       return "ok"
     }
     root.orphanUpAt = 0
     // A new intent. Everything queued or deferred before this is stale.
     root.bumpIntent()
+    root.releasePending = false
     releaseTimer.stop()
     enforceRetryTimer.stop()
     // A hold-back check armed for the old counters must not delay this press
@@ -1599,8 +1840,30 @@ Item {
     root.remuteCounts = ({})
     root.remuteWarned = ({})
     root.remuteHolds = ({})
+    root.releaseSound = ""
     root.held = true
     root.requestOpen()
+    return "ok"
+  }
+
+  // Toggle: each press flips the target inputs. The state is set before the
+  // action is queued so every later check sees the state it acts on; the
+  // action itself re-checks that state and the generation after listing.
+  function togglePress() {
+    root.orphanUpAt = 0
+    releaseTimer.stop()
+    enforceRetryTimer.stop()
+    idleCheckTimer.stop()
+    root.nodeRefreshQueued = false
+    root.enforceAttempt = 0
+    root.remuteCounts = ({})
+    root.remuteWarned = ({})
+    root.remuteHolds = ({})
+    root.releasePending = false
+    root.bumpIntent()
+    var on = Model.toggleNext(root.toggleOn)
+    root.toggleOn = on
+    root.enqueue({ kind: "toggle", on: on, sound: "toggle" })
     return "ok"
   }
 
@@ -1614,6 +1877,9 @@ Item {
 
   function pttUp(_arg) {
     if (!root.settingsReady) return ""
+    // A release does nothing in toggle mode: hide the release delay and do
+    // not touch the microphone.
+    if (!Model.releaseMutes(root.mode)) return "ok"
     if (!root.held) {
       // The release overtook its press. Remember it so a press arriving within
       // the tap window does not open the mic (L1).
@@ -1624,9 +1890,13 @@ Item {
     // The release is a new intent: an open that has not run yet is stale.
     root.bumpIntent()
     root.held = false
+    // Stay HELD in the card until this mute is confirmed.
+    root.releasePending = true
+    // Remember that this mute is the user's release: only that may sound.
+    root.releaseSound = "release"
     var delay = root.releaseDelayMs
     if (delay > 0) root.startRelease(delay)
-    else root.requestReleaseMute()
+    else root.requestReleaseMute(root.releaseSound)
     return "ok"
   }
 
@@ -1640,6 +1910,8 @@ Item {
 
   Component.onDestruction: {
     root.tearingDown = true
+    root.toggleOn = false
+    root.releasePending = false
     root.bumpIntent()
     releaseTimer.stop()
     enforceRetryTimer.stop()
@@ -1657,6 +1929,9 @@ Item {
     setterProcess.running = false
     pactlProcess.running = false
     legacyBindsProcess.running = false
+    soundStart.stop()
+    soundPlayer.running = false
+    root.releaseSound = ""
     var unbindTeardown = root.pendingUnbind.slice()
     if (root.boundChord !== "") unbindTeardown.push(root.boundChord)
     // A chord whose eval landed but was never verified lives only here.

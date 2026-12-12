@@ -32,11 +32,39 @@ BarWidget {
     ? bar.shell.serviceFor(root.moduleName) : null
   readonly property var localSettings: Model.normalize(root.settings)
 
-  readonly property string muteTarget: root.service ? root.service.muteTarget : root.localSettings.muteTarget
-  readonly property bool hasKey: root.service ? root.service.hasKey : root.localSettings.hasKey
-  readonly property int releaseDelay: root.service ? root.service.releaseDelayMs : root.localSettings.releaseDelayMs
-  readonly property string keyLabel: root.service ? root.service.keyLabel : Model.keyLabel(root.localSettings.chord)
+  // The card shows the widget's own settings, which the host refreshes on every
+  // shellConfig change. The service's copy only moves in syncPluginApis(), so
+  // displaying it would make a click look like it did nothing.
+  readonly property string muteTarget: root.localSettings.muteTarget
+  readonly property bool hasKey: root.localSettings.hasKey
+  readonly property int releaseDelay: root.localSettings.releaseDelayMs
+  readonly property string keyLabel: Model.keyLabel(root.localSettings.chord)
+  readonly property string mode: root.localSettings.mode
+  readonly property string modeLabel: Model.modeLabel(root.mode)
+  // Sounds: a separate choice for mic on and mic off, and one volume.
+  // The service's config is the effective setting: setSettings updates it in
+  // the same call as the card's own edit, so the pickers and the Volume row
+  // never lag behind a copy of shell.json the bar has not re-injected yet.
+  readonly property var effectiveSounds: root.service && root.service.config
+    ? root.service.config : root.localSettings
+  readonly property string soundOnValue: root.effectiveSounds.soundOn
+  readonly property string soundOffValue: root.effectiveSounds.soundOff
+  readonly property int soundVolume: root.effectiveSounds.soundVolume
+  readonly property bool soundsEnabled: root.soundOnValue !== "none"
+    || root.soundOffValue !== "none"
+  // The volume the slider shows. The setting catches up once a drag settles,
+  // so the preview plays once, not on every step.
+  property int volumeDraft: Model.DEFAULTS.soundVolume
+  // The volume the setting held before this card's own edit. The host
+  // re-injects its copy of shell.json on a later event, and that copy can
+  // still carry the old volume after a save, so the card keeps its own value
+  // until a refresh agrees with it. -1 while there is nothing to protect.
+  property int volumeBase: -1
+  property double volumeBaseAt: 0
   readonly property bool held: root.service ? root.service.held === true : false
+  // Push-to-talk: the release delay has passed but the mute is not confirmed
+  // yet, so the microphone is genuinely still open. The service owns this.
+  readonly property bool releasing: root.service ? root.service.releasing === true : false
   readonly property bool pttUnavailable: root.service ? root.service.bindsOk === false : false
   readonly property string pttProblem: root.service ? String(root.service.bindError || "") : ""
   readonly property string muteProblem: root.service ? String(root.service.lastError || "") : ""
@@ -109,6 +137,8 @@ BarWidget {
     ? root.service.targetMuted
     : Model.targetMuted(root.inputRows, root.muteTarget, root.defaultRow)
   readonly property bool live: !root.muted
+  // The microphone is open now: held, still being released, or confirmed live.
+  readonly property bool openNow: Model.openState(root.held, root.releasing, root.muted)
 
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
@@ -120,26 +150,37 @@ BarWidget {
   readonly property color mutedInk: Qt.rgba(
     root.barForeground.r, root.barForeground.g, root.barForeground.b, 0.58)
 
-  readonly property string glyph: root.muted ? "󰍭" : "󰍬"
-  readonly property string stateWord: root.held ? "HELD" : (root.muted ? "MUTED" : "LIVE")
-  readonly property color stateColor: root.held || root.live ? root.accent : root.popupText
+  readonly property string glyph: root.openNow ? "󰍬" : "󰍭"
+  // HELD is push-to-talk only, and it covers the release delay and the mute
+  // that follows it: the microphone is still open then, so LIVE would flicker.
+  readonly property string stateWord: Model.displayState(
+    root.mode, root.held, root.releasing, root.muted)
+  readonly property color stateColor: root.mode === "toggle"
+    ? (root.live ? root.accent : root.popupText)
+    : (root.held || root.releasing || root.live ? root.accent : root.popupText)
 
   // ---- tooltip ------------------------------------------------------------
 
   readonly property string shortProblem: root.pttProblem.length > 56
     ? root.pttProblem.slice(0, 53) + "..." : root.pttProblem
 
-  // Two short lines: push to talk, then the state with the key. The icon is
-  // not a mute button: only the shortcut changes the microphone.
+  // Two short lines: the mode, then the state with the key. The icon is not a
+  // mute button: only the shortcut changes the microphone.
   readonly property string tooltipText: {
     if (root.pttUnavailable)
-      return "Push to talk\nPTT off: " + (root.shortProblem || "shortcut not registered")
+      return root.modeLabel + "\nPTT off: " + (root.shortProblem || "shortcut not registered")
         + " · left click for settings"
-    if (root.held) return "Push to talk\nLive · listening"
+    if (root.mode === "toggle") {
+      if (!root.hasKey)
+        return root.modeLabel + "\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
+      return root.modeLabel + "\n" + (root.muted ? "Muted" : "Live")
+        + " · press " + root.keyLabel + " to toggle"
+    }
+    if (root.held || root.releasing) return root.modeLabel + "\nLive · listening"
     if (!root.hasKey)
-      return "Push to talk\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
-    if (root.live) return "Push to talk\nLive · listening"
-    return "Push to talk\nMuted · hold " + root.keyLabel + " to talk"
+      return root.modeLabel + "\n" + (root.muted ? "Muted" : "Live") + " · no shortcut set"
+    if (root.live) return root.modeLabel + "\nLive · listening"
+    return root.modeLabel + "\nMuted · hold " + root.keyLabel + " to talk"
   }
 
   implicitWidth: button.implicitWidth
@@ -151,17 +192,122 @@ BarWidget {
   }
 
   // If the card is closed by anything else while a shortcut is being
-  // captured, put the old binds back.
-  onOpenedChanged: if (!root.opened && root.capturing !== "") root.cancelCapture()
+  // captured, put the old binds back. A volume drag that has not settled yet
+  // is saved on the way out, without a preview.
+  onOpenedChanged: {
+    // The card keeps its content while closed; start at the top next time.
+    if (cardScroll) cardScroll.contentY = 0
+    if (root.opened) return
+    if (root.capturing !== "") root.cancelCapture()
+    if (volumeSettle.running) {
+      volumeSettle.stop()
+      root.setSetting("soundVolume", root.volumeDraft)
+    }
+  }
 
   // The spin box owns its value while the user edits it, so reassert it when
   // the setting changes from anywhere else (`omarchy bar set`, another card).
-  onSettingsChanged: if (releaseField) releaseField.field.value = root.releaseDelay
+  // The live settings also reach the service here, covering `omarchy bar set`
+  // and hand edits, which never pass through setSettings below.
+  //
+  // Read the new settings object itself: `localSettings` is a binding, and it
+  // has not been re-evaluated yet when this handler runs, so it still holds
+  // the previous copy. That stale copy was behind the volume snapping back and
+  // the sound pickers losing their choice.
+  onSettingsChanged: {
+    var fresh = Model.normalize(root.settings)
+    if (releaseField) releaseField.field.value = fresh.releaseDelayMs
+    root.syncVolume(fresh)
+    if (root.service && typeof root.service.applyEntry === "function")
+      root.service.applyEntry(root.serviceEntry(fresh))
+  }
+
+  Component.onCompleted: root.volumeDraft = root.soundVolume
+
+  // ---- volume -------------------------------------------------------------
+  //
+  // The slider owns the volume while the user holds it. A settings refresh is
+  // adopted only when no local edit is in flight and the refresh is not the
+  // copy from before the card's own save.
+
+  // A gesture, a click on the track, or the card closing asks for a volume.
+  // The setting it replaces is remembered so a late refresh cannot undo it.
+  function draftVolume(value) {
+    var next = Math.round(value)
+    if (next === root.volumeDraft) return
+    if (root.volumeBase < 0) {
+      root.volumeBase = root.soundVolume
+      root.volumeBaseAt = Date.now()
+    }
+    root.volumeDraft = next
+    volumeSettle.restart()
+  }
+
+  // True while a refresh still carries the copy from before this card's save.
+  // The guard expires so an outside change back to the old value still lands.
+  function volumeIsStale(volume) {
+    return root.volumeBase >= 0
+      && Date.now() - root.volumeBaseAt < 4000
+      && volume === root.volumeBase
+      && root.volumeBase !== root.volumeDraft
+  }
+
+  function syncVolume(fresh) {
+    if (!volumeSlider || volumeSlider.dragging || volumeSettle.running) return
+    if (root.volumeIsStale(fresh.soundVolume)) return
+    root.volumeBase = -1
+    root.volumeDraft = fresh.soundVolume
+  }
+
+  // What the service is told. A refresh from before the card's save must not
+  // carry its old volume into the service: the card's own value wins until
+  // the host copy catches up.
+  function serviceEntry(fresh) {
+    if (!root.volumeIsStale(fresh.soundVolume)) return fresh
+    var next = Model.merged(fresh)
+    next.soundVolume = root.volumeDraft
+    return next
+  }
+
+  // ---- sound preview ------------------------------------------------------
+  //
+  // The card plays what it just picked, at the current volume. The service
+  // owns the player; nothing here touches the microphone.
+
+  function previewSound(id, kind) {
+    if (!id || id === "none") return
+    if (root.service && typeof root.service.previewSound === "function")
+      root.service.previewSound(id, kind)
+  }
+
+  // The volume preview is the last sound picked: mic on if there is one,
+  // otherwise mic off. Read from the service, which setSettings updates at
+  // once, so a pick followed by a drag previews the new pick.
+  function previewLastSound() {
+    var config = root.effectiveSounds
+    if (config.soundOn !== "none") root.previewSound(config.soundOn, "on")
+    else if (config.soundOff !== "none") root.previewSound(config.soundOff, "off")
+  }
+
+  Timer {
+    id: volumeSettle
+    interval: 300
+    repeat: false
+    onTriggered: {
+      root.setSetting("soundVolume", root.volumeDraft)
+      root.previewLastSound()
+    }
+  }
 
   // Writes settings back through the shell, which persists the whole entry.
+  // The service is told at once: updateEntryInline only updates the shell's
+  // config, and service.barConfig is not refreshed until some unrelated plugin
+  // event, so waiting for it would leave the old target in place.
   function setSettings(next) {
     if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
     root.bar.shell.updateEntryInline(root.moduleName, next)
+    if (root.service && typeof root.service.applyEntry === "function")
+      root.service.applyEntry(next)
   }
 
   function setSetting(name, value) {
@@ -405,7 +551,7 @@ BarWidget {
     height: Math.min(button.height, Style.bar.iconCanvas + Style.space(8))
     radius: Style.cornerRadius
     color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
-    opacity: root.live ? 1 : 0
+    opacity: root.openNow ? 1 : 0
 
     Behavior on opacity {
       NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
@@ -430,9 +576,9 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.glyph
-    active: root.live
+    active: root.openNow
     activeColor: root.accent
-    foreground: root.muted ? root.mutedInk : root.barForeground
+    foreground: root.openNow ? root.barForeground : root.mutedInk
     tooltipText: root.tooltipText
 
     // Left click is the settings card. Right click is left unhandled: the
@@ -472,7 +618,7 @@ BarWidget {
     // card that receives the key presses.
     focusTarget: keyCatcher
     contentWidth: popup.fittedContentWidth(Style.space(300))
-    contentHeight: popup.fittedContentHeight(card.implicitHeight, Style.space(520))
+    contentHeight: popup.fittedContentHeight(cardScroll.contentHeight)
 
     Item {
       id: keyCatcher
@@ -483,200 +629,335 @@ BarWidget {
       Keys.onPressed: function(event) { root.handleCaptureKey(event) }
     }
 
-    Column {
-      id: card
-      // The controls are inert while a shortcut is being captured; the
-      // key catcher above and the full-screen overlay handle the input.
+    // The card scrolls when the content is taller than the panel lets it
+    // grow: nothing is drawn past the card's own edge.
+    Flickable {
+      id: cardScroll
+      // The controls are inert while a shortcut is being captured; the key
+      // catcher above and the full-screen overlay handle the input.
       enabled: root.capturing === "" && !root.checking
       width: parent ? parent.width : Style.space(300)
-      spacing: Style.space(4)
+      height: parent ? parent.height : Style.space(360)
+      contentWidth: width
+      contentHeight: card.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height
 
-      // Header: the same glyph and the state.
-      Item {
-        width: parent.width
-        implicitHeight: Math.max(mark.implicitHeight, header.implicitHeight) + Style.space(6)
+      Column {
+        id: card
+        width: parent ? parent.width : Style.space(300)
+        spacing: Style.space(4)
 
-        Text {
-          id: mark
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          text: root.glyph
-          textFormat: Text.PlainText
-          color: root.stateColor
-          font.family: root.family
-          font.pixelSize: Style.font.heading
-        }
-
-        Column {
-          id: header
-          anchors.left: mark.right
-          anchors.leftMargin: Style.space(8)
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(1)
+        // Header: the same glyph and the state.
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(mark.implicitHeight, header.implicitHeight) + Style.space(6)
 
           Text {
-            width: parent.width
-            text: "HoldMic"
-            textFormat: Text.PlainText
-            color: root.popupText
-            font.family: root.family
-            font.pixelSize: Style.font.title
-            font.bold: true
-          }
-
-          Text {
-            width: parent.width
-            text: root.stateWord + " · Push to talk"
+            id: mark
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.glyph
             textFormat: Text.PlainText
             color: root.stateColor
             font.family: root.family
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            font.letterSpacing: 0.8
+            font.pixelSize: Style.font.heading
+          }
+
+          Column {
+            id: header
+            anchors.left: mark.right
+            anchors.leftMargin: Style.space(8)
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Text {
+              width: parent.width
+              text: "HoldMic"
+              textFormat: Text.PlainText
+              color: root.popupText
+              font.family: root.family
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+
+            Text {
+              width: parent.width
+              text: root.stateWord + " · " + root.modeLabel
+              textFormat: Text.PlainText
+              color: root.stateColor
+              font.family: root.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 0.8
+            }
           }
         }
-      }
 
-      PanelSeparator { foreground: root.popupText }
+        PanelSeparator { foreground: root.popupText }
 
-      PanelSectionHeader {
-        text: "Shortcuts"
-        foreground: root.popupText
-        fontFamily: root.family
-      }
+        PanelSectionHeader {
+          text: "Mode"
+          foreground: root.popupText
+          fontFamily: root.family
+        }
 
-      Button {
-        width: parent.width
-        leftAlign: true
-        bordered: true
-        text: root.capturing === "key"
-          ? "Push to talk: press a key..."
-          : "Push to talk: " + (root.keyLabel !== "" ? root.keyLabel : "not set")
-        foreground: root.popupText
-        background: "transparent"
-        accent: root.accent
-        fontFamily: root.family
-        fontSize: Style.font.bodySmall
-        onClicked: root.beginCapture("key")
-      }
-
-      Text {
-        width: parent.width
-        visible: root.capturing !== ""
-        text: "Press a key or mouse button. Esc cancels."
-        textFormat: Text.PlainText
-        wrapMode: Text.WordWrap
-        color: root.popupDim
-        font.family: root.family
-        font.pixelSize: Style.font.caption
-      }
-
-      Text {
-        width: parent.width
-        visible: root.captureMessage !== ""
-        text: root.captureMessage
-        textFormat: Text.PlainText
-        wrapMode: Text.WordWrap
-        color: root.urgent
-        font.family: root.family
-        font.pixelSize: Style.font.caption
-      }
-
-      PanelSeparator { foreground: root.popupText }
-
-      PanelSectionHeader {
-        text: "Mute target"
-        foreground: root.popupText
-        fontFamily: root.family
-        topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
-      }
-
-      ButtonGroup {
-        width: parent.width
-        options: [
-          { value: "allInputs", label: "All inputs" },
-          { value: "defaultInput", label: "Default" }
-        ]
-        value: root.muteTarget
-        foreground: root.popupText
-        background: "transparent"
-        accent: root.accent
-        fontFamily: root.family
-        fontSize: Style.font.bodySmall
-        onChanged: function(value) { root.setSetting("muteTarget", value) }
-      }
-
-      PanelSectionHeader {
-        text: "Release delay"
-        foreground: root.popupText
-        fontFamily: root.family
-        topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
-      }
-
-      NumberField {
-        id: releaseField
-        label: "Milliseconds after release"
-        from: 0
-        to: Model.RELEASE_DELAY_MAX
-        stepSize: 50
-        value: root.releaseDelay
-        foreground: root.popupText
-        accent: root.accent
-        fontFamily: root.family
-        fontSize: Style.font.bodySmall
-        onModified: function(value) { root.setSetting("releaseDelayMs", value) }
-      }
-
-      PanelSeparator { foreground: root.popupText }
-
-      Column {
-        width: parent.width
-        spacing: Style.space(1)
-        topPadding: Style.space(4)
-
-        Text {
+        ButtonGroup {
           width: parent.width
-          text: root.hasKey ? "Hold " + root.keyLabel + " to talk" : "No shortcut set"
-          textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
-          color: root.popupDim
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
+          options: [
+            { value: "pushToTalk", label: "Push to talk" },
+            { value: "toggle", label: "Toggle" }
+          ]
+          value: root.mode
+          foreground: root.popupText
+          background: "transparent"
+          accent: root.accent
+          fontFamily: root.family
+          fontSize: Style.font.bodySmall
+          onChanged: function(value) { root.setSetting("mode", value) }
+        }
+
+        PanelSectionHeader {
+          text: "Shortcuts"
+          foreground: root.popupText
+          fontFamily: root.family
+          topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
+        }
+
+        Button {
+          width: parent.width
+          leftAlign: true
+          bordered: true
+          text: root.capturing === "key"
+            ? "Press a key..."
+            : root.modeLabel + ": " + (root.keyLabel !== "" ? root.keyLabel : "not set")
+          foreground: root.popupText
+          background: "transparent"
+          accent: root.accent
+          fontFamily: root.family
+          fontSize: Style.font.bodySmall
+          onClicked: root.beginCapture("key")
         }
 
         Text {
           width: parent.width
-          visible: root.pttUnavailable
-          text: "Shortcut unavailable: " + (root.pttProblem || "not registered")
-          textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
-          color: root.urgent
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-        }
-
-        Text {
-          width: parent.width
-          visible: root.muteProblem !== ""
-          text: root.muteProblem
-          textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
-          color: root.urgent
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-        }
-
-        Text {
-          width: parent.width
-          text: root.muteTarget === "allInputs"
-            ? "Every input, including virtual sources, so a device picked by name cannot stay open."
-            : "Only the default input."
+          visible: root.capturing !== ""
+          text: "Press a key or mouse button. Esc cancels."
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
           color: root.popupDim
           font.family: root.family
           font.pixelSize: Style.font.caption
+        }
+
+        Text {
+          width: parent.width
+          visible: root.captureMessage !== ""
+          text: root.captureMessage
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.urgent
+          font.family: root.family
+          font.pixelSize: Style.font.caption
+        }
+
+        PanelSeparator { foreground: root.popupText }
+
+        PanelSectionHeader {
+          text: "Mute target"
+          foreground: root.popupText
+          fontFamily: root.family
+          topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
+        }
+
+        ButtonGroup {
+          width: parent.width
+          options: [
+            { value: "allInputs", label: "All inputs" },
+            { value: "defaultInput", label: "Default" }
+          ]
+          value: root.muteTarget
+          foreground: root.popupText
+          background: "transparent"
+          accent: root.accent
+          fontFamily: root.family
+          fontSize: Style.font.bodySmall
+          onChanged: function(value) { root.setSetting("muteTarget", value) }
+        }
+
+        PanelSeparator { foreground: root.popupText }
+
+        PanelSectionHeader {
+          text: "Sounds"
+          foreground: root.popupText
+          fontFamily: root.family
+          topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(4)
+
+          Dropdown {
+            id: soundOnPicker
+            width: parent.width
+            label: "Mic on"
+            options: Model.SOUND_OPTIONS
+            foreground: root.popupText
+            fontFamily: root.family
+            onChanged: function(value) {
+              root.setSetting("soundOn", value)
+              root.previewSound(value, "on")
+            }
+          }
+
+          // A Binding survives the Dropdown's own write to `value` and follows
+          // the effective setting on every change; an inline `value:` binding
+          // does not.
+          Binding {
+            target: soundOnPicker
+            property: "value"
+            value: root.soundOnValue
+          }
+
+          Dropdown {
+            id: soundOffPicker
+            width: parent.width
+            label: "Mic off"
+            options: Model.SOUND_OPTIONS
+            foreground: root.popupText
+            fontFamily: root.family
+            onChanged: function(value) {
+              root.setSetting("soundOff", value)
+              root.previewSound(value, "off")
+            }
+          }
+
+          Binding {
+            target: soundOffPicker
+            property: "value"
+            value: root.soundOffValue
+          }
+
+          // Volume only matters when a sound is picked, so it stays hidden
+          // until one is.
+          Column {
+            width: parent.width
+            spacing: Style.space(2)
+            visible: root.soundsEnabled
+
+            Text {
+              width: parent.width
+              text: "Volume · " + root.volumeDraft + "%"
+              textFormat: Text.PlainText
+              color: root.popupDim
+              font.family: root.family
+              font.pixelSize: Style.font.caption
+            }
+
+            PanelSlider {
+              id: volumeSlider
+              width: parent.width
+              bar: root.bar
+              minimum: 0
+              maximum: Model.SOUND_VOLUME_MAX
+              step: 1
+              integer: true
+              value: root.volumeDraft
+              // PanelSlider keeps its own liveValue and never writes `value`
+              // (4.6.1 and 4.5.0), so this inline binding holds through a
+              // drag: value only follows the draft.
+              onMoved: function(value) { root.draftVolume(value) }
+              onReleased: function(value) { root.draftVolume(value) }
+            }
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(4)
+          // The release delay belongs to push to talk; the value is kept.
+          visible: root.mode !== "toggle"
+
+          PanelSectionHeader {
+            text: "Release delay"
+            foreground: root.popupText
+            fontFamily: root.family
+            topPadding: Math.ceil(fontSize * 0.15) + Style.space(4)
+          }
+
+          NumberField {
+            id: releaseField
+            width: parent.width
+            label: "Milliseconds after release"
+            from: 0
+            to: Model.RELEASE_DELAY_MAX
+            stepSize: 50
+            value: root.releaseDelay
+            foreground: root.popupText
+            accent: root.accent
+            fontFamily: root.family
+            fontSize: Style.font.bodySmall
+            onModified: function(value) { root.setSetting("releaseDelayMs", value) }
+          }
+        }
+
+        PanelSeparator { foreground: root.popupText }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(1)
+          topPadding: Style.space(4)
+
+          Text {
+            width: parent.width
+            text: !root.hasKey ? "No shortcut set"
+              : root.mode === "toggle"
+                ? "Press " + root.keyLabel + " to toggle"
+                : "Hold " + root.keyLabel + " to talk"
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: root.popupDim
+            font.family: root.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            width: parent.width
+            visible: root.pttUnavailable
+            text: "Shortcut unavailable: " + (root.pttProblem || "not registered")
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: root.urgent
+            font.family: root.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            width: parent.width
+            visible: root.muteProblem !== ""
+            text: root.muteProblem
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: root.urgent
+            font.family: root.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            width: parent.width
+            text: root.muteTarget === "allInputs"
+              ? "Every input, including virtual sources, so a device picked by name cannot stay open."
+              : "Only the default input."
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: root.popupDim
+            font.family: root.family
+            font.pixelSize: Style.font.caption
+          }
         }
       }
     }

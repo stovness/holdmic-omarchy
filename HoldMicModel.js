@@ -16,16 +16,37 @@ var IPC_BASE = "omarchy-shell " + PLUGIN_ID
 
 var MUTE_TARGETS = ["allInputs", "defaultInput"]
 
+var MODES = ["pushToTalk", "toggle"]
+
 // The manifest's barWidget.defaults mirror this object; the tests compare them.
 var DEFAULTS = {
   key: "mouse:276",
   modifiers: "",
+  mode: "pushToTalk",
   muteTarget: "allInputs",
   consumeKey: true,
-  releaseDelayMs: 0
+  releaseDelayMs: 0,
+  soundOn: "none",
+  soundOff: "none",
+  soundVolume: 60
 }
 
 var RELEASE_DELAY_MAX = 2000
+
+// The sound choices, in card order. "none" is silence and the default: an
+// existing user hears nothing until they pick something.
+var SOUND_OPTIONS = [
+  { value: "none", label: "None" },
+  { value: "click", label: "Click" },
+  { value: "blip", label: "Blip" },
+  { value: "chime", label: "Chime" },
+  { value: "pop", label: "Pop" },
+  { value: "beep", label: "Beep" }
+]
+
+var SOUND_IDS = ["none", "click", "blip", "chime", "pop", "beep"]
+
+var SOUND_VOLUME_MAX = 100
 
 var MODIFIER_NAMES = {
   SUPER: 1, SUPER_L: 1, SUPER_R: 1,
@@ -112,19 +133,47 @@ function delayValue(value, fallback) {
   return number
 }
 
+function soundIdValue(value, fallback) {
+  var id = String(value === undefined || value === null ? "" : value)
+  return SOUND_IDS.indexOf(id) === -1 ? fallback : id
+}
+
+function soundVolumeValue(value, fallback) {
+  var number = Number(value)
+  if (value === undefined || value === null || value === "" || !isFinite(number))
+    return fallback
+  number = Math.round(number)
+  if (number < 0) return 0
+  if (number > SOUND_VOLUME_MAX) return SOUND_VOLUME_MAX
+  return number
+}
+
+// pw-play takes a linear 0..1 volume.
+function soundVolumeFraction(value) {
+  var volume = soundVolumeValue(value, DEFAULTS.soundVolume)
+  return (volume / 100).toFixed(2)
+}
+
 function normalize(settings) {
   var source = settings && typeof settings === "object" ? settings : {}
   var key = stringValue(source.key, DEFAULTS.key)
   var modifiers = stringValue(source.modifiers, DEFAULTS.modifiers)
+  var mode = stringValue(source.mode, DEFAULTS.mode)
+  // pushToMute and anything else an older card saved mean push to talk now.
+  if (MODES.indexOf(mode) === -1) mode = DEFAULTS.mode
   var muteTarget = stringValue(source.muteTarget, DEFAULTS.muteTarget)
   if (MUTE_TARGETS.indexOf(muteTarget) === -1) muteTarget = DEFAULTS.muteTarget
   var mainChord = chord(modifiers, key)
   return {
     key: key,
     modifiers: modifiers,
+    mode: mode,
     muteTarget: muteTarget,
     consumeKey: boolValue(source.consumeKey, DEFAULTS.consumeKey),
     releaseDelayMs: delayValue(source.releaseDelayMs, DEFAULTS.releaseDelayMs),
+    soundOn: soundIdValue(source.soundOn, DEFAULTS.soundOn),
+    soundOff: soundIdValue(source.soundOff, DEFAULTS.soundOff),
+    soundVolume: soundVolumeValue(source.soundVolume, DEFAULTS.soundVolume),
     chord: mainChord,
     hasKey: mainChord !== ""
   }
@@ -137,10 +186,26 @@ function merged(settings) {
   return {
     key: norm.key,
     modifiers: norm.modifiers,
+    mode: norm.mode,
     muteTarget: norm.muteTarget,
     consumeKey: norm.consumeKey,
-    releaseDelayMs: norm.releaseDelayMs
+    releaseDelayMs: norm.releaseDelayMs,
+    soundOn: norm.soundOn,
+    soundOff: norm.soundOff,
+    soundVolume: norm.soundVolume
   }
+}
+
+// The sound fields on their own. They are not an intent change: picking a
+// sound must never mute the microphone, so they are kept out of settingsKey
+// and compared with this instead.
+function soundKey(settings) {
+  var norm = normalize(settings)
+  return JSON.stringify({
+    on: norm.soundOn,
+    off: norm.soundOff,
+    volume: norm.soundVolume
+  })
 }
 
 // The fields whose change is a real intent change. shell.barConfig is
@@ -149,17 +214,82 @@ function settingsKey(settings) {
   var norm = normalize(settings)
   return JSON.stringify({
     chord: norm.chord,
+    mode: norm.mode,
     muteTarget: norm.muteTarget,
     consumeKey: norm.consumeKey,
     releaseDelayMs: norm.releaseDelayMs
   })
 }
 
-// A stale action may still run when it only restores push-to-talk's safe
-// state: muted while the key is not held and no release delay is pending.
-// This keeps a safe-state mute from being lost to a later, unrelated bump.
-function safeMuteAction(held, releasePending, kind, muted) {
-  if (held || releasePending) return false
+// ---- sounds ---------------------------------------------------------------
+//
+// A sound belongs to a user-driven transition, once that transition is
+// confirmed: a push-to-talk press that really opened the microphone, the mute
+// its release really caused, or a toggle press. Nothing else plays: not the
+// startup mute, not idle enforcement, not a hotplug follow-up, not a settings
+// change that mutes, not a retry of a transition that already sounded.
+
+var SOUND_TRIGGERS = ["press", "release", "toggle"]
+
+// Which sound id, if any, a confirmed transition should play. "" means no
+// sound at all. opts:
+//   trigger  "press" | "release" | "toggle" | anything else for silence
+//   kind     "on" for a confirmed open, "off" for a confirmed mute
+//   current  the transition still belongs to the live intent
+//   token    identifies this one transition; lastToken the one already played
+//   soundOn, soundOff, volume  the settings at confirmation time
+function transitionSound(opts) {
+  if (!opts || typeof opts !== "object") return ""
+  if (opts.current !== true) return ""
+  if (SOUND_TRIGGERS.indexOf(String(opts.trigger || "")) === -1) return ""
+  var token = String(opts.token || "")
+  if (token !== "" && token === String(opts.lastToken || "")) return ""
+  if (soundVolumeValue(opts.volume, DEFAULTS.soundVolume) === 0) return ""
+  var pick = opts.kind === "on" ? opts.soundOn : opts.soundOff
+  var id = soundIdValue(pick, "none")
+  return id === "none" ? "" : id
+}
+
+// The file a sound id plays: sounds/<id>-on.wav or -off.wav, relative to the
+// plugin directory. "" when there is no sound.
+function soundFile(id, kind) {
+  var sound = soundIdValue(id, "none")
+  if (sound === "none") return ""
+  return "sounds/" + sound + (kind === "off" ? "-off" : "-on") + ".wav"
+}
+
+// A file: URL from Qt.resolvedUrl back to the local path pw-play needs.
+function fileUrlToPath(url) {
+  var text = String(url === undefined || url === null ? "" : url)
+  if (text.indexOf("file://") === 0) text = text.slice(7)
+  return text
+}
+
+// The open sound belongs to a microphone that is open now: a press released
+// before its open was confirmed (a quick tap) must not play it.
+function openSoundWanted(mode, toggleOn, held) {
+  if (mode === "toggle") return toggleOn === true
+  return held === true
+}
+
+// The off sound belongs to a microphone that is muted now. A re-press that
+// overtook the release mute cancels it.
+function muteSoundWanted(mode, toggleOn, held) {
+  if (mode === "toggle") return toggleOn !== true
+  return held !== true
+}
+
+// A stale action may still run when it only restores the idle state: muted
+// while push-to-talk is not held and no release delay is pending, or while
+// toggle is off. This keeps a safe-state mute from being lost to a later,
+// unrelated bump.
+function safeMuteAction(mode, toggleOn, held, releasePending, kind, muted) {
+  if (kind === "toggle") return false
+  if (mode === "toggle") {
+    if (toggleOn === true) return false
+  } else if (held || releasePending) {
+    return false
+  }
   if (kind === "mute" || kind === "enforce") return true
   if (kind === "ids" && muted === true) return true
   return false
@@ -175,29 +305,78 @@ function intentValid(generation, currentGeneration, destroyed) {
 
 // Whether a mute may run now. Push-to-talk must not be muted while its key
 // is held, and no mute may run while a release delay is pending: the delay
-// owns the mute and runs it when it expires.
-function muteAllowed(held, releasePending) {
+// owns the mute and runs it when it expires. Toggle is muted while off.
+function muteAllowed(mode, toggleOn, held, releasePending) {
+  if (mode === "toggle") return toggleOn !== true
   return !held && !releasePending
 }
 
-// An unmute is only ever valid while the push-to-talk key is held. A release,
-// a settings change or a capture must be able to invalidate it.
-function unmuteAllowed(held) {
+// An unmute is only ever valid while the microphone is meant to be open: the
+// push-to-talk key is held, or toggle is on. A release, a settings change, a
+// mode switch or a capture must be able to invalidate it.
+function unmuteAllowed(mode, toggleOn, held) {
+  if (mode === "toggle") return toggleOn === true
   return held === true
 }
 
-// A failed setter retry: an unmute may only reopen while the key is still
-// held, independent of the generation check. A mute retry still runs when the
-// idle mute path is allowed.
-function retryAllowed(held, releasePending, muted) {
-  if (muted === false) return unmuteAllowed(held)
-  return muteAllowed(held, releasePending)
+// A failed setter retry: an unmute may only reopen while the microphone is
+// still meant to be open, independent of the generation check. A mute retry
+// still runs when the idle mute path is allowed.
+function retryAllowed(mode, toggleOn, held, releasePending, muted) {
+  if (muted === false) return unmuteAllowed(mode, toggleOn, held)
+  return muteAllowed(mode, toggleOn, held, releasePending)
 }
 
-// The idle state is strict: whenever the key is not held, no release delay is
-// pending, and any target input is live, it must be muted again.
-function idleMuteNeeded(held, releasePending, targetMuted) {
+// The idle state is strict: push-to-talk is muted whenever the key is not held
+// and no release delay is pending, and toggle is muted while it is off. While
+// toggle is on the inputs are live and are not fought, so neither an outside
+// mute nor an unmute needs an action.
+function idleMuteNeeded(mode, toggleOn, held, releasePending, targetMuted) {
+  if (mode === "toggle") return toggleOn !== true && targetMuted !== true
   return !held && !releasePending && !targetMuted
+}
+
+// A toggle press flips the state. It is the only thing that does.
+function toggleNext(toggleOn) {
+  return toggleOn !== true
+}
+
+// Whether a queued toggle action still belongs to the current intent and the
+// current toggle state. Both are checked at execution time: a later press or
+// a settings change bumps the generation, and a mode switch leaves toggle off.
+function toggleActionValid(mode, toggleOn, wantedOn, generation, currentGeneration, destroyed) {
+  if (destroyed === true) return false
+  if (mode !== "toggle") return false
+  if (Number(generation) !== Number(currentGeneration)) return false
+  return (toggleOn === true) === (wantedOn === true)
+}
+
+// A push-to-talk release mutes after the delay; a toggle release does nothing.
+function releaseMutes(mode) {
+  return mode !== "toggle"
+}
+
+// A hotplugged input follows the current state: opened while toggle is on.
+function toggleOpenNeeded(mode, toggleOn) {
+  return mode === "toggle" && toggleOn === true
+}
+
+function modeLabel(mode) {
+  return mode === "toggle" ? "Toggle" : "Push to talk"
+}
+
+// The card's state word. HELD covers the release delay and the release mute in
+// flight, because the microphone is still open then; MUTED only after the mute
+// is confirmed. Toggle mode only ever says LIVE or MUTED.
+function displayState(mode, held, releasing, muted) {
+  if (mode === "toggle") return muted === true ? "MUTED" : "LIVE"
+  if (held === true || releasing === true) return "HELD"
+  return muted === true ? "MUTED" : "LIVE"
+}
+
+// Whether the microphone is open now, for the icon and the pill.
+function openState(held, releasing, muted) {
+  return held === true || releasing === true || muted !== true
 }
 
 // L1: a release that reaches the shell before its press. If the down follows
@@ -819,6 +998,7 @@ function bindScript(options) {
   var consume = opts.consumeKey !== false
   var ipc = opts.ipc || IPC_BASE
   var mainChord = String(opts.chord || "")
+  var toggle = opts.mode === "toggle"
   var lines = []
   var oldChords = []
   if (opts.oldChord) oldChords.push(String(opts.oldChord))
@@ -830,7 +1010,11 @@ function bindScript(options) {
   if (unbind !== "") lines.push(unbind)
 
   if (mainChord === "") return lines.join("\n")
-  lines.push(bindLine(mainChord, ipc + " pttDown x", "HoldMic push-to-talk (press)", !consume, false))
+  // One bind in both modes: the press is the whole gesture in toggle, and
+  // push-to-talk adds its release half below.
+  var description = toggle ? "HoldMic toggle (press)" : "HoldMic push-to-talk (press)"
+  lines.push(bindLine(mainChord, ipc + " pttDown x", description, !consume, false))
+  if (toggle) return lines.join("\n")
   lines.push(bindLine(mainChord, ipc + " pttUp x", "HoldMic push-to-talk (release)", true, true))
   return lines.join("\n")
 }
@@ -840,13 +1024,33 @@ if (typeof module !== "undefined") {
     PLUGIN_ID: PLUGIN_ID,
     IPC_BASE: IPC_BASE,
     MUTE_TARGETS: MUTE_TARGETS,
+    MODES: MODES,
     DEFAULTS: DEFAULTS,
     RELEASE_DELAY_MAX: RELEASE_DELAY_MAX,
+    SOUND_OPTIONS: SOUND_OPTIONS,
+    SOUND_IDS: SOUND_IDS,
+    SOUND_VOLUME_MAX: SOUND_VOLUME_MAX,
     delayValue: delayValue,
+    soundIdValue: soundIdValue,
+    soundVolumeValue: soundVolumeValue,
+    soundVolumeFraction: soundVolumeFraction,
+    soundKey: soundKey,
+    transitionSound: transitionSound,
+    soundFile: soundFile,
+    fileUrlToPath: fileUrlToPath,
+    openSoundWanted: openSoundWanted,
+    muteSoundWanted: muteSoundWanted,
     muteAllowed: muteAllowed,
     unmuteAllowed: unmuteAllowed,
     retryAllowed: retryAllowed,
     idleMuteNeeded: idleMuteNeeded,
+    toggleNext: toggleNext,
+    toggleActionValid: toggleActionValid,
+    toggleOpenNeeded: toggleOpenNeeded,
+    releaseMutes: releaseMutes,
+    modeLabel: modeLabel,
+    displayState: displayState,
+    openState: openState,
     finishedTap: finishedTap,
     liveIdsKey: liveIdsKey,
     mutableByHold: mutableByHold,

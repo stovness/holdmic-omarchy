@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "uk.stov.holdmic",
   "name": "HoldMic",
-  "version": "0.4.4",
+  "version": "0.6.0",
   "author": "HoldMic",
-  "description": "Push-to-talk microphone control for the Omarchy bar.",
+  "description": "Push-to-talk and toggle microphone control for the Omarchy bar.",
   "license": "MIT",
   "kinds": [
     "service",
@@ -16,22 +16,31 @@
   },
   "barWidget": {
     "displayName": "HoldMic",
-    "description": "Push-to-talk microphone state and key",
+    "description": "Push-to-talk and toggle microphone state and key",
     "category": "Audio",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
       "key": "mouse:276",
       "modifiers": "",
+      "mode": "pushToTalk",
       "muteTarget": "allInputs",
       "consumeKey": true,
-      "releaseDelayMs": 0
+      "releaseDelayMs": 0,
+      "soundOn": "none",
+      "soundOff": "none",
+      "soundVolume": 60
     },
     "schema": [
       {
+        "key": "mode",
+        "type": "string",
+        "label": "Mode"
+      },
+      {
         "key": "key",
         "type": "string",
-        "label": "Push-to-talk key"
+        "label": "Shortcut key"
       },
       {
         "key": "modifiers",
@@ -52,6 +61,21 @@
         "key": "releaseDelayMs",
         "type": "number",
         "label": "Release delay (ms)"
+      },
+      {
+        "key": "soundOn",
+        "type": "string",
+        "label": "Mic on sound"
+      },
+      {
+        "key": "soundOff",
+        "type": "string",
+        "label": "Mic off sound"
+      },
+      {
+        "key": "soundVolume",
+        "type": "number",
+        "label": "Sound volume"
       }
     ]
   }
