@@ -32,11 +32,17 @@ Item {
 
   // ---- settings -----------------------------------------------------------
 
-  // The widget's inline shell.json entry, wherever it sits on the bar.
+  // The widget's inline shell.json entry, wherever it sits on the bar. On
+  // 4.5.0 this plugin copy lags one write behind: it is an event source for
+  // refreshEntry only, never the entry a write is applied from.
   readonly property var entry: root.findBarEntry()
   // The last applied settings. Kept when the entry disappears, so the
   // service does not fall back to the defaults and mute with no widget.
   property var config: Model.normalize({})
+  // The last raw entry the service applied. On 4.5.0 the plugin's shell copy
+  // lags one shell.json write behind, so the legacy-key cleanup merges from
+  // this instead of reading findBarEntry() again (L2).
+  property var lastEntry: null
   property bool entryReady: false
   readonly property string mode: config.mode
   readonly property string muteTarget: config.muteTarget
@@ -113,9 +119,13 @@ Item {
   // and teardown; every deferred action captures it and is dropped if it is no
   // longer current.
   property int intentGeneration: 0
-  // The settings key of the last real change; shell.barConfig is re-emitted
-  // with equivalent contents all the time, and that must not bump intent.
-  property string appliedSettingsKey: ""
+  // A dropped unmute is retried after a fresh listing: right after startup or
+  // a failed listing the node view can be empty or stale, and that must not
+  // lose the user's open. Bounded per intent.
+  property var openRetryPairs: []
+  property int openRetryGeneration: 0
+  property int openRetryAttempts: 0
+  property bool openRetryHotplug: false
   property bool tearingDown: false
   property real releaseDeadline: 0
   property int releaseGeneration: 0
@@ -226,6 +236,21 @@ Item {
   // Settings are only known once the host hands over a bar entry for this
   // widget. Without one, keep the last applied config and stay off the mic.
   property bool settingsReady: false
+  // True once the settings have been ready at least once, so the service has
+  // managed the mic since it loaded. widgetGone clears settingsReady before
+  // the shells destroy the service (reload, disable) and the close setter is
+  // killed in the same tick; teardown gates on this record so the mute still
+  // runs for everything that was opened (H1).
+  property bool managed: false
+  onSettingsReadyChanged: if (root.settingsReady) root.managed = true
+  // Live bar widget views. The bar builds one per monitor, so only the last
+  // one leaving means the bar no longer hosts HoldMic.
+  property int widgetViews: 0
+  // True once a view has registered. A bar that never hosts the widget keeps
+  // the plain settings-driven binds; after the last view goes, the binds go
+  // with it (L1).
+  property bool widgetSeen: false
+  readonly property bool widgetAbsent: root.widgetSeen && root.widgetViews === 0
 
   Component.onCompleted: {
     root.refreshEntry()
@@ -234,11 +259,18 @@ Item {
   onShellChanged: root.refreshEntry()
   onEntryChanged: root.refreshEntry()
 
+  // The shell copy seeds settings only until a view has registered. After
+  // that the widget lifecycle decides presence and the handed copy decides
+  // settings: the shell copy can be one write behind, and on an in-place
+  // shell.json reload it is briefly absent (H1).
   function refreshEntry() {
     if (root.tearingDown) return
+    if (root.widgetSeen) return
     var entry = root.findBarEntry()
     if (!entry) {
       if (!root.entryReady) return
+      console.info("HoldMic: settings from shell copy gone, views "
+        + root.widgetViews + " (unbind)")
       root.entryReady = false
       root.settingsReady = false
       root.bindPaused = false
@@ -256,8 +288,10 @@ Item {
     if (!root.entryReady) {
       root.entryReady = true
       root.settingsReady = true
+      root.lastEntry = entry
       root.config = Model.normalize(entry)
-      root.appliedSettingsKey = Model.settingsKey(entry)
+      console.info("HoldMic: settings from shell copy " + root.config.mode
+        + "/" + root.config.muteTarget + " (startup)")
       // L-B: a toggle-key bind from an older build is unbound only when the
       // binds list shows a HoldMic bind on it, then the key is dropped.
       root.legacyToggleChord = Model.legacyToggleChord(entry)
@@ -271,43 +305,115 @@ Item {
     root.applyEntry(entry)
   }
 
-  // One settings path, used by the barConfig handler above and by the widget.
-  // The shell only refreshes a service's barConfig in syncPluginApis(), not
-  // when updateEntryInline() persists shell.json, so a card click reaches the
-  // service here first. The settings key folds the equivalent re-emissions
-  // that follow (the config storm).
+  // One settings path, used by the shell handler above and by the widget. The
+  // shell copy is only read in refreshEntry, which stops once a view has
+  // registered; the widget's onSettingsChanged then hands each fresh copy. So a
+  // handed copy is applied as given, and re-reading the shell copy here would
+  // apply N-1 after N and revert a newer setting (H1/D3).
+  // The mode and target fields decide what is a new intent, never object
+  // identity: a coalesced update or an entry mutated in place must still be
+  // applied.
+  //
+  // Once a view exists its handed copy is the settings source (H1). A removed
+  // widget took the settingsReady flag with it; the view that registers again
+  // hands the fresh entry, which re-establishes them here. No close belongs to
+  // this path: widgetGone closed and cleared the toggle when the last view
+  // went.
   function applyEntry(entry) {
-    if (root.tearingDown || !root.settingsReady) return
+    if (root.tearingDown) return
     if (!entry || typeof entry !== "object") return
-    var key = Model.settingsKey(entry)
-    if (key === root.appliedSettingsKey) {
+    if (!root.settingsReady) {
+      if (root.widgetViews === 0) return
+      var was = root.config
+      root.entryReady = true
+      root.settingsReady = true
+      root.lastEntry = entry
+      root.config = Model.normalize(entry)
+      if (Model.intentChange(was, entry).changed)
+        console.info("HoldMic: settings " + was.mode + "/" + was.muteTarget + " -> "
+          + root.config.mode + "/" + root.config.muteTarget + " (widget back)")
+      else
+        console.info("HoldMic: settings " + root.config.mode + "/"
+          + root.config.muteTarget + " (widget back, unchanged)")
+      root.legacyToggleChord = Model.legacyToggleChord(entry)
+      if (root.legacyToggleChord !== "" && !root.legacyCleanupDone)
+        root.startLegacyCleanup()
+      root.bindPaused = false
+      root.requestBinds(0)
+      root.enforceIdle()
+      return
+    }
+    root.lastEntry = entry
+    var change = Model.intentChange(root.config, entry)
+    if (!change.changed) {
       // A sound choice is not a new intent: it must not mute the microphone.
       // Keep the service's copy current so the next transition plays it.
       if (Model.soundKey(entry) !== Model.soundKey(root.config))
         root.config = Model.normalize(entry)
       return
     }
-    root.config = Model.normalize(entry)
-    root.appliedSettingsKey = key
+    var next = Model.normalize(entry)
+    // One line per real change. The mode and target the service actually
+    // applied are what makes a missed or coalesced shell.json write visible
+    // in the VM log.
+    console.info("HoldMic: settings " + root.config.mode + "/" + root.config.muteTarget
+      + " -> " + next.mode + "/" + next.muteTarget
+      + (change.modeChanged ? " mode" : "") + (change.targetChanged ? " target" : ""))
+    // Close with the mode and target that are still in force: applying the
+    // new ones first lets a narrower target hide what the old one opened
+    // (M2/D3).
     root.handleIntentChange()
+    root.config = next
     root.requestBinds(150)
     root.enforceIdle()
   }
 
   // One whole-script timeout, then a second run after an orphaned wpctl could
   // have landed (M4/N-M4). The second sleep outlasts the 2 s per-id timeout.
-  function execTeardownMute(script) {
-    Quickshell.execDetached(["timeout", "-s", "KILL", "3", "sh", "-c", script])
-    Quickshell.execDetached(["timeout", "-s", "KILL", "6", "sh", "-c",
-      "sleep 2.5; " + script])
+  // Both runs take the same positional id/name args, so the in-script identity
+  // check runs again on the second attempt.
+  function execTeardownMute(script, pairs) {
+    Quickshell.execDetached(Model.muteCommand(script, pairs, 3, 0))
+    Quickshell.execDetached(Model.muteCommand(script, pairs, 6, 2500))
   }
 
   // Detached unbind of chords that must not survive the current state. The
   // chords stay in pendingUnbind so a later cycle tries again (N-L4).
+  // The eval runs through a tracked Process, one at a time: a rebind waits for
+  // it to exit instead of guessing at a settle time, so a slow hyprctl cannot
+  // land after the fresh bind and remove it (L1). The timeout bounds a stall
+  // and lets the queue move on.
+  property var unbindQueue: []
+
   function unbindDetached(chords) {
     root.rememberPending(chords)
+    if (Model.unbindScript(chords) === "") return
+    root.unbindQueue.push(chords)
+    root.runUnbindQueue()
+  }
+
+  function runUnbindQueue() {
+    if (root.tearingDown || unbindProcess.running) return
+    var chords = []
+    while (root.unbindQueue.length > 0)
+      chords = chords.concat(root.unbindQueue.shift())
     var script = Model.unbindScript(chords)
-    if (script !== "") Quickshell.execDetached(["hyprctl", "eval", script])
+    if (script === "") {
+      // Nothing left to unbind: a bind that waited for the queue runs now.
+      root.startBinds()
+      return
+    }
+    unbindProcess.command = ["timeout", "3", "hyprctl", "eval", script]
+    unbindProcess.running = true
+  }
+
+  Process {
+    id: unbindProcess
+    command: ["hyprctl", "eval", ""]
+    running: false
+    onExited: function(exitCode) {
+      root.runUnbindQueue()
+    }
   }
 
   function unbindNow() {
@@ -342,12 +448,54 @@ Item {
     root.dropLegacyToggleKey()
   }
 
+  // L2: merge from the last entry the service applied. findBarEntry() lags one
+  // write on 4.5.0, so writing its copy back could persist N-1 over a setting
+  // the user changed after the last plugin event.
   function dropLegacyToggleKey() {
-    if (!root.settingsReady) return
-    var entry = root.findBarEntry()
-    if (!entry) return
+    if (!root.settingsReady || root.legacyToggleChord === "") return
+    var entry = root.lastEntry
+    if (!entry || typeof entry !== "object") return
     if (!root.shell || typeof root.shell.updateEntryInline !== "function") return
     root.shell.updateEntryInline(Model.PLUGIN_ID, Model.merged(entry))
+  }
+
+  // L1: the widget drives presence. The shell copy lags one write on 4.5.0,
+  // so its removal push cannot be relied on to notice the widget is gone. The
+  // last live view mutes and unbinds, and the first view back binds again.
+  function widgetAlive() {
+    var wasEmpty = root.widgetViews === 0
+    root.widgetSeen = true
+    root.widgetViews += 1
+    console.info("HoldMic: widget views " + root.widgetViews)
+    // A bar reload destroys its view and builds a new one straight away; the
+    // binds return with that view, after the unbind widgetGone issued (L1).
+    // After a full removal settingsReady is false and the copied entry the
+    // widget registers with re-establishes them (applyEntry).
+    if (wasEmpty && root.settingsReady) root.requestBinds(0)
+  }
+
+  function widgetGone() {
+    if (root.widgetViews > 0) root.widgetViews -= 1
+    console.info("HoldMic: widget views " + root.widgetViews
+      + (root.widgetViews === 0 ? " (last view gone)" : ""))
+    if (root.widgetViews > 0 || root.tearingDown || !root.settingsReady) return
+    root.bumpIntent()
+    root.held = false
+    root.toggleOn = false
+    root.releasePending = false
+    releaseTimer.stop()
+    root.releaseSound = ""
+    // The close still runs: the queue has no settingsReady gate at dispatch,
+    // and it must run before the flag goes.
+    root.closeMute("")
+    // The shell copy lags or is briefly absent, so it cannot seed these again.
+    // The next view hands its own copy to applyEntry, which re-establishes
+    // them without a close (H1).
+    root.entryReady = false
+    root.settingsReady = false
+    // No live view: a bound key would open a mic that nothing on screen
+    // reports. A view that comes back registers again (L1).
+    root.unbindNow()
   }
 
   Process {
@@ -387,6 +535,9 @@ Item {
 
   function requestBinds(delay) {
     if (root.tearingDown) return
+    // A bar that hosted the widget and has none now has no hotkey: a press
+    // must not open a mic with no indicator (L1).
+    if (root.widgetAbsent) return
     root.bindWanted = true
     if (root.bindPaused || root.bindRunning) return
     bindDebounce.interval = delay === undefined ? 150 : delay
@@ -396,9 +547,26 @@ Item {
   function startBinds() {
     if (root.tearingDown) return
     bindDebounce.stop()
+    if (root.widgetAbsent) {
+      // The queued cycle belongs to a view that is gone; the next view asks
+      // again (L1).
+      root.bindWanted = false
+      return
+    }
     if (!root.settingsReady || root.bindRunning || root.bindPaused) return
+    // A view that came straight back must not register before the unbind that
+    // went with the last one has exited: the bind script removes the old
+    // chord first, and a late unbind would remove the new bind (L1). The
+    // unbind Process calls back into startBinds when its queue drains.
+    if (unbindProcess.running || root.unbindQueue.length > 0) {
+      root.bindWanted = true
+      return
+    }
     // A rebind removes the release half; a held key would lose its release.
-    root.rebindIntent()
+    // Re-registering the same settings is not a new intent: a Toggle the user
+    // turned on while this cycle waited stays on, or a deferred rebind closes
+    // it silently about one hyprctl latency after the press (M1).
+    if (root.held) root.handleIntentChange()
     root.bindTimedOut = false
     root.bindWanted = false
     root.bindRunning = true
@@ -413,7 +581,8 @@ Item {
       return
     }
     // A retried attempt also replaces the release half; do not strand a hold.
-    root.rebindIntent()
+    // A Toggle has no release half, so a retry leaves a press alone (M1).
+    if (root.held) root.handleIntentChange()
     root.bindAttempts += 1
     var script = Model.bindScript({
       chord: root.config.chord,
@@ -541,10 +710,10 @@ Item {
   function finishBindsCheck() {
     bindBindsTimeout.stop()
     if (root.tearingDown || root.bindTimedOut) return
-    if (!root.settingsReady) {
-      // The entry vanished between the eval landing and this check; the bind
-      // has no owner now, so unbind it here too (NB-3). Both stream and exit
-      // callbacks can land: only the first may unbind (NB-A).
+    if (!root.settingsReady || root.widgetAbsent) {
+      // The entry or the last view vanished between the eval landing and this
+      // check; the bind has no owner now, so unbind it here too (NB-3). Both
+      // stream and exit callbacks can land: only the first may unbind (NB-A).
       if (root.bindsChecked) return
       root.bindsChecked = true
       root.unbindDetached([root.evalChord])
@@ -601,8 +770,9 @@ Item {
   }
 
   function bindSucceeded() {
-    if (!root.settingsReady) {
-      // The entry vanished while this eval was landing; remove it now.
+    if (!root.settingsReady || root.widgetAbsent) {
+      // The entry or the last view vanished while this eval was landing;
+      // remove it now (L1).
       root.unbindDetached([root.evalChord])
       root.finishBindCycle()
       return
@@ -800,7 +970,12 @@ Item {
   // A settings or config change is a new intent. A held key would never see
   // its release, so mute now; a pending release keeps the time it had left.
   // A toggle-on never survives: every settings change, mode switch, key
-  // change and reload ends muted.
+  // change and reload ends muted. The close runs even when no toggle is on:
+  // a session that already lost its toggle state can still have live inputs
+  // under the old mode or target, and a target change must not leave them
+  // live (D3). With no toggle, no key and no release pending that close is
+  // idle and plans only HoldMic's own pairs, never target membership it did
+  // not open (L1).
   function handleIntentChange() {
     root.bumpIntent()
     enforceRetryTimer.stop()
@@ -811,7 +986,6 @@ Item {
     root.remuteCounts = ({})
     root.remuteWarned = ({})
     root.remuteHolds = ({})
-    var wasToggledOn = root.toggleOn
     root.toggleOn = false
     // A pending release belongs to the transition the old settings had; the
     // mute it causes is not the user's release any more, so it stays silent.
@@ -823,9 +997,9 @@ Item {
       root.requestReleaseMute()
     } else if (releaseTimer.running) {
       root.startRelease(Math.max(0, root.releaseDeadline - Date.now()))
-    } else if (wasToggledOn) {
-      // A toggle that was on must close everything it opened before the new
-      // target can hide them (M2).
+    } else {
+      // With the old mode and target still in force, close what the session
+      // opened and the old target's live inputs (M2/D3).
       root.closeMute("")
     }
   }
@@ -840,8 +1014,8 @@ Item {
     root.hotplugOpen()
   }
   // A default change is separate: with the default as target the former one
-  // is no longer the target and is muted, while the new one only follows the
-  // toggle if it is a new device.
+  // is no longer the target and is muted, while the new one keeps its own mute;
+  // a live one joins the record, and only a default HoldMic parked reopens.
   onDefaultSourceChanged: {
     root.scheduleIdleCheck(true)
     root.hotplugDefaultChange()
@@ -974,18 +1148,69 @@ Item {
 
   // The one close path: Toggle off, a push-to-talk release, a settings or mode
   // change while toggled on, and teardown. The model prunes the record to ids
-  // that are still the same live node and returns the target plus the opened
-  // ids that remain.
+  // that are still the same live node and returns the targets with the name
+  // each one is known by, plus the opened ids that remain. With no toggle on,
+  // no key held and no release pending the close is idle: membership is not
+  // HoldMic's, so it plans only what the record and the pending mutes own
+  // (L1).
   function closePlan() {
+    var ownOnly = !root.toggleOn && !root.held && !root.releasePending
+      && !releaseTimer.running
     var plan = Model.bookClose(root.book, root.currentInputEntries(),
-      root.liveNodeEntries(), root.muteTarget, root.defaultId())
+      root.liveNodeEntries(), root.muteTarget, root.defaultId(), ownOnly)
     root.book = plan.book
-    return plan.ids
+    // An open that has been decided but not confirmed is still open as far as
+    // a close is concerned: a release in the same moment must not leave it
+    // live.
+    return Model.unionPairs(plan.pairs, root.openInFlight())
+  }
+
+  // Unmutes are dispatched one at a time and the record gains them on
+  // confirmation, so a close has to look at the queue as well. A retry that
+  // is still waiting on its timer, and an unmute waiting for a fresh listing,
+  // are just as open as a queued action (D3).
+  function openInFlight() {
+    var pairs = []
+    if (!root.setterHandled && root.setterMuted === false)
+      pairs = Model.unionPairs(pairs, root.setterPairs)
+    for (var i = 0; i < root.actionQueue.length; i++) {
+      var action = root.actionQueue[i]
+      if (action.kind === "ids" && action.muted === false)
+        pairs = Model.unionPairs(pairs, action.pairs)
+    }
+    if (root.retryMuted === false && setterRetryTimer.running)
+      pairs = Model.unionPairs(pairs, root.retryPairs)
+    if (openRetryTimer.running)
+      pairs = Model.unionPairs(pairs, root.openRetryPairs)
+    return pairs
   }
 
   function closeMute(sound) {
-    root.enqueue({ kind: "ids", ids: root.closePlan(), muted: true,
-      retry: false, sound: sound })
+    root.enqueue({ kind: "ids", pairs: root.closePlan(), muted: true,
+      retry: false, sound: sound, pend: true })
+  }
+
+  // A close or release mute that failed for a pair the view could not show
+  // (the PipeWire core was down) is kept as a pending idle mute (L1). Only a
+  // mute that owns this way (pend) adds one: idle enforcement re-derives its
+  // targets from the current intent and never leaves a pair behind (L2).
+  // While idle, a device change looks the recorded name up in the fresh view
+  // and mutes whatever carries it in one silent action; the usual guards run at
+  // dispatch (idle state, resolveTargets, the in-script name check). The entry
+  // stays until that mute confirms, so a press in between cannot forget it.
+  function flushPendingMutes() {
+    // L2: a pending mute is HoldMic's own promise, so it still runs after the
+    // widget is gone. General idle enforcement stays off without a view.
+    if (root.tearingDown || (!root.settingsReady && !root.widgetAbsent)) return
+    if (Model.asPairs(root.book.pendingMutes).length === 0) return
+    // Toggle on or a held key is not idle: those inputs are meant to be live.
+    if (!Model.muteAllowed(root.mode, root.toggleOn, root.held, releaseTimer.running))
+      return
+    var plan = Model.bookAfterIdleDevice(root.book, root.currentInputEntries())
+    root.book = plan.book
+    if (plan.pairs.length === 0) return
+    root.enqueue({ kind: "ids", pairs: plan.pairs, muted: true, retry: false,
+      pend: true })
   }
 
   // A device appeared or went. While toggle is on, a genuinely new input
@@ -994,12 +1219,21 @@ Item {
   // the snapshot whatever the target, so a mic seen during the session cannot
   // be unmuted by a later default change (M1).
   function hotplugOpen() {
-    if (root.tearingDown || !root.settingsReady) return
+    if (root.tearingDown || (!root.settingsReady && !root.widgetAbsent)) return
+    // A device change while idle is also the moment a mute that failed during
+    // a PipeWire restart gets its second chance (L1). That promise is the only
+    // thing a device change runs without settings: with no intent there is no
+    // open to derive (L2).
+    root.flushPendingMutes()
+    if (!root.settingsReady) return
     var plan = Model.bookAfterDevice(root.book, root.currentInputEntries(),
       root.liveNodeEntries(), root.mode, root.toggleOn, root.muteTarget)
     root.book = plan.book
-    if (plan.openIds.length === 0) return
-    root.enqueue({ kind: "ids", ids: plan.openIds, muted: false, retry: false })
+    if (plan.openPairs.length === 0) return
+    // A hotplug open is marked, so a dropped one is retried by re-running this
+    // same derivation from the fresh view (L1).
+    root.enqueue({ kind: "ids", pairs: plan.openPairs, muted: false,
+      retry: false, hotplug: true })
   }
 
   // The default source changed. With the default as target the former default
@@ -1018,34 +1252,45 @@ Item {
     root.knownDefaultId = newId
     root.knownDefaultName = newName
     if (!root.settingsReady) return
+    // A default change is a device change too: a pending idle mute whose name
+    // is back must not wait for another node event (L1).
+    root.flushPendingMutes()
     var plan = Model.bookAfterDefault(root.book, root.currentInputEntries(),
       root.liveNodeEntries(), oldId, oldName, newId, root.mode, root.toggleOn,
       root.muteTarget)
     root.book = plan.book
-    if (plan.muteIds.length > 0) {
+    if (plan.mutePairs.length > 0) {
       root.cancelUnmuteRetry(plan.muteIds)
-      root.enqueue({ kind: "ids", ids: plan.muteIds, muted: true,
-        retry: false, force: true, park: plan.parkMute === true })
+      root.enqueue({ kind: "ids", pairs: plan.mutePairs, muted: true,
+        retry: false, force: true, park: plan.parkMute === true, pend: true })
     }
-    if (plan.openIds.length > 0)
-      root.enqueue({ kind: "ids", ids: plan.openIds, muted: false, retry: false })
+    if (plan.openPairs.length > 0)
+      root.enqueue({ kind: "ids", pairs: plan.openPairs, muted: false,
+        retry: false, hotplug: true })
   }
 
   // A pending unmute retry for an input that is about to be muted would undo
   // that mute a moment later. Drop only those ids: other failed opens keep
-  // their retry (L7).
+  // their retry (L7). An open waiting for a fresh listing is trimmed with it:
+  // a retry re-derived from the view would reopen the input the mute just
+  // closed (L1).
   function cancelUnmuteRetry(ids) {
-    if (root.retryMuted !== false) return
     var drop = Model.unionIds(ids, [])
-    var left = Model.withoutIds(root.retryIds, drop)
-    root.retryIds = left
+    root.openRetryPairs = Model.withoutPairIds(root.openRetryPairs, drop)
+    if (root.openRetryPairs.length === 0) {
+      root.openRetryHotplug = false
+      openRetryTimer.stop()
+    }
+    if (root.retryMuted !== false) return
+    var left = Model.withoutPairIds(root.retryPairs, drop)
+    root.retryPairs = left
     if (left.length === 0) setterRetryTimer.stop()
     var queue = []
     for (var q = 0; q < root.actionQueue.length; q++) {
       var action = root.actionQueue[q]
       if (action.kind === "ids" && action.retry === true && action.muted === false) {
-        action.ids = Model.withoutIds(action.ids, drop)
-        if (action.ids.length === 0) continue
+        action.pairs = Model.withoutPairIds(action.pairs, drop)
+        if (action.pairs.length === 0) continue
       }
       queue.push(action)
     }
@@ -1087,6 +1332,10 @@ Item {
   // The press is the transition the open sound belongs to.
   function requestOpen() {
     var generation = root.intentGeneration
+    // A push-to-talk press starts a new gesture: a name lost in an earlier one
+    // is not a close target of this release (L1). A toggle press clears the
+    // same field in bookTogglePress.
+    root.book = Model.bookClearLost(root.book)
     // List first: a node-only list can collapse to the default on the real
     // shell. A release or a new intent while the listing runs drops the open;
     // the release mute still closes what it can see.
@@ -1095,18 +1344,25 @@ Item {
       if (!root.intentCurrent(generation)) return
       var entries = root.currentInputEntries()
       var ids = Model.toggleOpenIds(entries, root.muteTarget, root.defaultId())
-      root.book = Model.bookOpen(root.book, entries, ids)
-      root.enqueue({ kind: "ids", ids: ids, muted: false, retry: false, sound: "press" })
+      // The record gains the open only once wpctl confirms it (rule 3).
+      root.enqueue({ kind: "ids",
+        pairs: Model.namedPairs(ids, entries, root.book.openedNames),
+        muted: false, retry: false, sound: "press" })
     })
   }
 
   function bumpIntent() {
     root.intentGeneration += 1
+    // A new intent owns its own open retries. The pairs themselves stay until
+    // the timer fires or the next defer, so a close in this intent can still
+    // see an open it must mute (D3).
+    root.openRetryAttempts = 0
   }
 
-  // A pure rebind replaces the release half; a held push-to-talk key must be
-  // muted first (N-L8). A toggle-on must not survive a rebind either, since
-  // the bind it belongs to is about to be replaced.
+  // A config reload or a shortcut capture replaces the bind the session was
+  // using; a held push-to-talk key must be muted first (N-L8), and a toggle-on
+  // must not survive either. The service's own rebind and bind retry do not
+  // use this: re-registering the same settings is not a new intent (M1).
   function rebindIntent() {
     if (root.held) root.handleIntentChange()
     else if (root.toggleOn) root.handleIntentChange()
@@ -1181,7 +1437,7 @@ Item {
           root.entryNames = known
         }
         root.noteRemute([source.id])
-        root.setMute([source.id], true)
+        root.setMute([{ id: source.id, name: String(source.name || "") }], true)
         return
       }
       root.listSources(function(sources) {
@@ -1194,8 +1450,9 @@ Item {
       return
     }
     if (action.kind === "ids") {
-      root.setMute(action.ids, action.muted, action.retry === true, action.sound,
-        action.force === true, action.park === true)
+      root.setMute(action.pairs, action.muted, action.retry === true, action.sound,
+        action.force === true, action.park === true, action.hotplug === true,
+        action.pend === true)
       return
     }
     // An action this build does not know must not wedge the queue.
@@ -1225,23 +1482,23 @@ Item {
         var entries = root.currentInputEntries()
         root.book = Model.bookTogglePress(root.book, entries)
         var ids = Model.toggleOpenIds(entries, root.muteTarget, root.defaultId())
-        root.book = Model.bookOpen(root.book, entries, ids)
         if (ids.length === 0) {
           root.book = Model.bookMarkReady(root.book)
           root.hotplugOpen()
           root.finishAction()
           return
         }
-        root.setMute(ids, false, false, action.sound)
+        root.setMute(Model.namedPairs(ids, entries, root.book.openedNames), false,
+          false, action.sound)
       })
       return
     }
-    var ids = root.closePlan()
-    if (ids.length === 0) {
+    var pairs = root.closePlan()
+    if (pairs.length === 0) {
       root.finishAction()
       return
     }
-    root.setMute(ids, true, false, action.sound)
+    root.setMute(pairs, true, false, action.sound, false, false, false, true)
   }
 
   // The last check before a mute is issued. A released key with a delay
@@ -1294,25 +1551,70 @@ Item {
       return
     }
     root.noteRemute(ids)
-    root.setMute(ids, true)
+    root.setMute(Model.namedPairs(ids, entries, root.book.openedNames), true)
   }
 
   // Every mute path converges here. The sound trigger rides along so a
-  // confirmed transition can play once it is real.
-  function setMute(ids, muted, isRetry, sound, force, park) {
+  // confirmed transition can play once it is real. Targets are { id, name }
+  // pairs: the id alone is not an identity, because PipeWire reuses object ids
+  // for a different source once a node goes.
+  //
+  // An unmute that will not run still has to end a toggle-on open: the target
+  // snapshot closes the hotplug guard, and a device appearing now must still
+  // follow the toggle.
+  function abortAction(muted) {
+    if (muted === false && root.mode === "toggle" && root.toggleOn) {
+      root.book = Model.bookMarkReady(root.book)
+      root.hotplugOpen()
+    }
+    root.finishAction()
+  }
+
+  // An unmute that did not resolve was not proven gone: the node view can be
+  // empty right after startup or a failed listing. Keep the pairs and try
+  // again after a fresh listing, bounded, instead of losing the user's open.
+  // The retry re-derives the open from the fresh view instead of replaying
+  // these pairs (L1); they stay here so a close while the timer waits covers
+  // what was attempted.
+  function deferOpenRetry(pairs, hotplug) {
+    if (root.tearingDown || pairs.length === 0) return
+    if (root.openRetryGeneration !== root.intentGeneration) {
+      // Pairs from an earlier intent must not ride along with this one.
+      root.openRetryPairs = []
+      root.openRetryHotplug = false
+      root.openRetryGeneration = root.intentGeneration
+    }
+    if (root.openRetryAttempts >= 4) {
+      root.openRetryPairs = []
+      root.openRetryHotplug = false
+      root.openRetryAttempts = 0
+      return
+    }
+    root.openRetryPairs = Model.unionPairs(root.openRetryPairs, pairs)
+    if (hotplug === true) root.openRetryHotplug = true
+    root.openRetryAttempts += 1
+    openRetryTimer.restart()
+  }
+
+  // pend marks a mute that owns a pending idle pair when it fails for a pair
+  // the view cannot show: a close, a release, a forced former default or the
+  // flush. Enforcement never passes it (L2).
+  function setMute(targets, muted, isRetry, sound, force, park, hotplug, pend) {
+    var pairs = Model.asPairs(targets)
     // Drop one that is no longer allowed
     // instead of muting a held or release-pending microphone. An unmute has
     // the opposite rule: it may only run while the key is still held, so a
     // queued open or a late retry cannot reopen a released mic.
     if (muted === false && !Model.unmuteAllowed(root.mode, root.toggleOn, root.held)) {
-      root.finishAction()
+      root.abortAction(muted)
       return
     }
     // A forced former-default mute must not land on the input that is the
     // default again by the time it runs (a flap A to B to A, L6).
     if (force === true) {
-      ids = Model.forceMuteIds(ids, root.defaultId(), root.toggleOn)
-      if (ids.length === 0) {
+      pairs = Model.pairSubset(pairs,
+        Model.forceMuteIds(Model.pairIds(pairs), root.defaultId(), root.toggleOn))
+      if (pairs.length === 0) {
         root.finishAction()
         return
       }
@@ -1323,18 +1625,50 @@ Item {
       root.finishAction()
       return
     }
-    var script = Model.muteScript(ids, muted)
+    // The last point before dispatch: prove each pair still belongs to the
+    // source the change was decided for. A reused id must never open a
+    // stranger, and a mute must still reach the mic it meant (rule 2).
+    var resolved = Model.resolveTargets(pairs, root.currentInputEntries(),
+      muted === true)
+    pairs = resolved.send
+    if (muted === false && resolved.drop.length > 0) {
+      // An open that did not resolve was still attempted. A view that is empty
+      // right after startup or a settings change must not lose it, so keep the
+      // pairs as uncertain (a close mutes them, a reconnect is adopted) and
+      // try again after a fresh listing (L2/VM). This does not prune the
+      // confirmed record against a view that may be the thing that is empty.
+      root.book = Model.bookAddUncertain(root.book, root.liveNodeEntries(),
+        resolved.drop)
+      root.deferOpenRetry(resolved.drop, hotplug === true)
+    }
+    // A redirected force mute can land on the default that is current now, so
+    // the flap guard runs again on the resolved pairs (L1).
+    if (force === true) {
+      pairs = Model.pairSubset(pairs,
+        Model.forceMuteIds(Model.pairIds(pairs), root.defaultId(), root.toggleOn))
+    }
+    if (pairs.length === 0) {
+      // Nothing survived the resolve. A mute the idle state still owes must
+      // not wait for an unrelated device or listing event: arm the bounded
+      // retry, which re-lists and re-derives the pair with its fresh name
+      // (D4). Nothing is sent and the record is not touched.
+      if (muted === true) root.scheduleEnforceRetry()
+      root.abortAction(muted)
+      return
+    }
+    var script = Model.muteScript(pairs, muted)
     if (script === "") {
-      root.finishAction()
+      root.abortAction(muted)
       return
     }
     root.setterGeneration = root.intentGeneration
     root.setterSound = String(sound || "")
-    root.setterIds = Array.isArray(ids) ? ids.slice() : []
+    root.setterPairs = pairs
     root.setterMuted = muted === true
     root.setterRetry = isRetry === true
     root.setterForce = force === true
     root.setterPark = park === true
+    root.setterPend = pend === true
     root.setterHandled = false
     root.setterStreamDone = false
     root.setterExited = false
@@ -1342,39 +1676,49 @@ Item {
     root.setterOutput = ""
     root.setterError = ""
     // One timeout around the whole set: a stalled wpctl cannot leave the
-    // script (or its children) running past it (M4).
-    setterProcess.command = ["timeout", "-s", "KILL", "3", "sh", "-c", script]
+    // script (or its children) running past it (M4). The id/name pairs are
+    // positional args, so the script checks identity right before set-mute.
+    setterProcess.command = Model.muteCommand(script, pairs, 3, 0)
     setterProcess.running = true
     setterTimeout.restart()
   }
 
-  property var setterIds: []
+  property var setterPairs: []
   property string setterSound: ""
   property bool setterMuted: true
   property bool setterRetry: false
   property bool setterForce: false
   property bool setterPark: false
+  property bool setterPend: false
   property bool setterHandled: true
   property bool setterStreamDone: false
   property bool setterExited: false
   property int setterExitCode: -1
   property string setterOutput: ""
   property string setterError: ""
-  property var retryIds: []
+  property var retryPairs: []
   property bool retryMuted: true
   property bool retryForce: false
   property bool retryPark: false
+  property bool retryPend: false
   property string retrySound: ""
 
   // Only untyped sources are published here; a typed node's live audio.muted
-  // is the truth and must not be shadowed by a copy.
-  function untypedNames(ids) {
+  // is the truth and must not be shadowed by a copy. The pair name is the one
+  // the change was sent for, so a redirected mute publishes the source it
+  // actually reached.
+  function untypedNames(pairs) {
     var names = ({})
-    for (var i = 0; i < ids.length; i++) {
-      var id = ids[i]
-      var name = root.entryNames[id]
-      if (!name && root.book.openedNames) name = root.book.openedNames[id]
-      if (!name) continue
+    var list = Model.asPairs(pairs)
+    for (var i = 0; i < list.length; i++) {
+      var id = list[i].id
+      var name = list[i].name
+      if (name === "") {
+        var known = root.entryNames[id]
+        if (!known && root.book.openedNames) known = root.book.openedNames[id]
+        name = String(known || "")
+      }
+      if (name === "") continue
       var node = root.nodeFor(name)
       if (node && node.audio) continue
       names[id] = name
@@ -1394,11 +1738,13 @@ Item {
     // Copy everything the retry needs before finishing the action: startBinds
     // and the next queued action overwrite these fields (L4).
     var exitCode = root.setterExitCode
-    var ids = root.setterIds.slice()
+    var pairs = root.setterPairs.slice()
+    var ids = Model.pairIds(pairs)
     var muted = root.setterMuted
     var wasRetry = root.setterRetry
     var wasForced = root.setterForce
     var wasParked = root.setterPark
+    var wasPend = root.setterPend
     var generation = root.setterGeneration
     var sound = root.setterSound
     var result = Model.parseMuteResults(root.setterOutput, ids)
@@ -1407,15 +1753,51 @@ Item {
     var settle = Model.settleEntries(entries, root.book, live)
     // Only a real audio input can be a real failure. An id whose node has gone
     // is dropped from the record instead of being reported or retried (M3).
-    var failed = Model.failedLiveIds(ids, result, settle)
-    var next = Model.applyMuteResults(root.sourceStates, root.untypedNames(ids),
+    // A close treats a skipped id as a failure to retry: the inspect proved
+    // the id no longer names the source, the mic may still be live, and the
+    // retry re-resolves the name to the source's id now (M1). An open is not
+    // retried to a skipped id; it stays an uncertain open (L4).
+    var failed = muted
+      ? Model.muteRetryIds(ids, result, settle)
+      : Model.failedLiveIds(ids, result, settle)
+    var next = Model.applyMuteResults(root.sourceStates, root.untypedNames(pairs),
       ids, muted, result)
     if (next !== root.sourceStates) root.sourceStates = next
     // Per id, never all or nothing: confirmed and vanished ids leave the
     // record, failed live ids stay so the next close tries again. Liveness is
-    // node based, not the shrunken listing.
-    if (muted) root.book = Model.bookAfterMute(root.book, live, ids, result, wasParked)
-    else root.book = Model.bookAfterUnmute(root.book, live)
+    // node based, not the shrunken listing. Only the exact id and name that
+    // wpctl confirmed may touch the record (rule 3).
+    if (muted) root.book = Model.bookAfterMute(root.book, live, pairs, result,
+      wasParked, wasPend)
+    else {
+      // A sent pair that failed, timed out or was skipped by the in-script
+      // check was still an attempted open: keep it as uncertain, never as
+      // ownership (L2/VM). A skipped id is not retried to the same id (L4);
+      // the record covers it and the next resolve re-checks it.
+      root.book = Model.bookAfterUnmute(root.book, live,
+        Model.pairSubset(pairs, result.ok),
+        Model.pairSubset(pairs, Model.unionIds(result.failed, result.skipped)))
+    }
+    // A failed id the node view no longer carries has nothing for wpctl
+    // inspect to prove and no id a retry could use: the setup script recreates
+    // hm_mic_* under new ids. Its name is what survives, so it moves to
+    // pendingMutes and names itself in the log; the id retry and the enforce
+    // retry belong to the failures that still point at a node (L3). Sending it
+    // was still right: a lagging view is not proof the source went (M1).
+    var staleIds = []
+    if (muted && failed.length > 0) {
+      var stale = Model.staleIdPairs(Model.pairSubset(pairs, failed), live)
+      if (stale.length > 0) {
+        root.book = Model.bookAddPending(root.book, stale)
+        staleIds = Model.pairIds(stale)
+        var staleNames = []
+        for (var s = 0; s < stale.length; s++)
+          staleNames.push(stale[s].name === "" ? String(stale[s].id) : stale[s].name)
+        console.info("HoldMic: mute stays pending, no node for "
+          + staleNames.join(","))
+        failed = Model.withoutIds(failed, staleIds)
+      }
+    }
     // The toggle-on open has run: lift the hotplug guard, then open anything
     // that appeared while it was running.
     var wasReady = root.book.ready
@@ -1424,34 +1806,63 @@ Item {
       if (wasReady !== true) root.hotplugOpen()
     }
     if (failed.length === 0) {
+      if (staleIds.length > 0) {
+        // Every failure was an id the node view does not carry: the names
+        // wait in pendingMutes and nothing retries them, but the close is not
+        // confirmed, so no sound belongs to it (L3).
+        root.listSources(function() { root.finishAction() })
+        return
+      }
       if (muted) {
         root.enforceAttempt = 0
         enforceRetryTimer.stop()
       }
       root.lastError = ""
       // Play before finishAction: it clears the release flag the sound
-      // decision reads, and starts the next action.
-      root.noteConfirmedSound(muted, sound, generation)
+      // decision reads, and starts the next action. A skipped id proved
+      // nothing about its source, so that is not a confirmed transition and
+      // no sound belongs to it (M1).
+      if (result.skipped.length === 0)
+        root.noteConfirmedSound(muted, sound, generation)
       root.finishAction()
       return
     }
     root.lastError = "wpctl could not change the microphone"
     var detail = String(root.setterError || root.setterOutput || "").replace(/\s+/g, " ").trim()
-    console.warn("HoldMic: " + root.lastError + " (failed ids " + failed.join(",") + ")"
+    // The id alone never says which device a VM pass lost: name every failed
+    // id from the pairs this run was built for.
+    var failedNames = []
+    for (var f = 0; f < failed.length; f++) {
+      var failedName = ""
+      for (var n = 0; n < pairs.length; n++)
+        if (pairs[n].id === failed[f]) { failedName = String(pairs[n].name || ""); break }
+      failedNames.push(failedName === "" ? "?" : failedName)
+    }
+    console.warn("HoldMic: " + root.lastError + " (failed ids " + failed.join(",")
+      + ", names " + failedNames.join(",") + ")"
       + (exitCode !== 0 ? ", exit " + exitCode : "") + (detail ? ": " + detail : ""))
     // Schedule the one retry before finishAction can start the next action.
     if (!wasRetry && failed.length > 0 && root.intentCurrent(generation)) {
-      root.retryIds = failed.slice()
+      // A retry carries the same id and name it was decided for, and re-runs
+      // the identity check at its own dispatch time (rule 2).
+      root.retryPairs = Model.pairSubset(pairs, failed)
       root.retryMuted = muted
       root.retryForce = wasForced
       root.retryPark = wasParked
+      root.retryPend = wasPend
       root.retrySound = sound
       root.retryGeneration = generation
       setterRetryTimer.restart()
     }
-    // A failed idle mute keeps trying the mode's promise.
-    if (muted && root.safeMuteRetryState())
-      root.scheduleEnforceRetry()
+    // A failed idle mute keeps trying the mode's promise. L2: with no widget
+    // there is no idle enforcement left, so a close that keeps failing leaves
+    // its names pending for the next device event instead (flushPendingMutes).
+    if (muted) {
+      if (root.widgetAbsent && wasPend === true)
+        root.book = Model.bookAddPending(root.book, Model.pairSubset(pairs, failed))
+      else if (root.safeMuteRetryState())
+        root.scheduleEnforceRetry()
+    }
     // Re-read the real states before finishing: an unconfirmed source must
     // never be left published as muted.
     root.listSources(function() { root.finishAction() })
@@ -1517,12 +1928,54 @@ Item {
       if (!root.intentCurrent(root.retryGeneration)) return
       root.enqueue({
         kind: "ids",
-        ids: root.retryIds,
+        pairs: root.retryPairs,
         muted: root.retryMuted,
         retry: true,
         force: root.retryForce,
         park: root.retryPark,
+        pend: root.retryPend,
         sound: root.retrySound
+      })
+    }
+  }
+
+  // An unmute that resolveTargets could not place is retried after a fresh
+  // listing. The listing is asynchronous, so the timer enqueues an ordinary
+  // ids action and every guard (intent, unmuteAllowed, resolveTargets) runs
+  // again when it dispatches. The open is re-derived from the fresh view, not
+  // replayed: a pair frozen as { id, "" } could never acquire the name the
+  // listing now has, and a pair that was the default could open an input the
+  // user no longer targets (L1).
+  Timer {
+    id: openRetryTimer
+    interval: 400
+    repeat: false
+    onTriggered: {
+      if (root.tearingDown) return
+      var dropped = root.openRetryPairs
+      var generation = root.openRetryGeneration
+      var hotplug = root.openRetryHotplug
+      root.openRetryPairs = []
+      root.openRetryHotplug = false
+      if (dropped.length === 0) return
+      if (!root.intentCurrent(generation)) return
+      if (!Model.unmuteAllowed(root.mode, root.toggleOn, root.held)) return
+      root.listSources(function() {
+        if (!root.intentCurrent(generation)) return
+        if (!Model.unmuteAllowed(root.mode, root.toggleOn, root.held)) return
+        // A dropped hotplug open reruns the hotplug derivation, then both
+        // kinds carry the re-derived pairs below (L1). The flag also keeps
+        // the retry from adding the current default: a hotplug open only
+        // covers the inputs the derivation decided on, so an input muted
+        // outside HoldMic keeps its mute (M3). The re-enqueued action carries
+        // the flag too, so a second drop is retried as a hotplug open again
+        // instead of falling back to the toggle-on branch (M1).
+        if (hotplug) root.hotplugOpen()
+        var pairs = Model.openRetryPairs(dropped, root.currentInputEntries(),
+          root.book.openedNames, root.muteTarget, root.defaultId(), hotplug)
+        if (pairs.length === 0) return
+        root.enqueue({ kind: "ids", pairs: pairs, muted: false, retry: false,
+          hotplug: hotplug })
       })
     }
   }
@@ -1859,6 +2312,9 @@ Item {
 
   function pttDown(_arg) {
     if (!root.settingsReady) return ""
+    // No live view: a press must not open a mic that nothing on screen
+    // reports (L1).
+    if (root.widgetAbsent) return ""
     // Toggle mode uses the same key: the press is the whole gesture.
     if (root.mode === "toggle") return root.togglePress()
     if (root.held) return ""
@@ -1903,6 +2359,8 @@ Item {
   // action is queued so every later check sees the state it acts on; the
   // action itself re-checks that state and the generation before it runs.
   function togglePress() {
+    // A press that raced the unbind must not open the mic either (L1).
+    if (root.widgetAbsent) return ""
     root.orphanUpAt = 0
     releaseTimer.stop()
     enforceRetryTimer.stop()
@@ -1972,6 +2430,10 @@ Item {
 
   Component.onDestruction: {
     root.tearingDown = true
+    // Capture the opens that are still in flight before the timers and the
+    // setter stop: their wpctl may still land, so the teardown mute must cover
+    // them (M4/D3).
+    var teardownOpens = root.openInFlight()
     root.toggleOn = false
     root.releasePending = false
     root.bumpIntent()
@@ -1979,6 +2441,7 @@ Item {
     enforceRetryTimer.stop()
     setterTimeout.stop()
     setterRetryTimer.stop()
+    openRetryTimer.stop()
     idleCheckTimer.stop()
     remuteResetTimer.stop()
     bindRetry.stop()
@@ -1991,6 +2454,9 @@ Item {
     setterProcess.running = false
     pactlProcess.running = false
     legacyBindsProcess.running = false
+    // The teardown unbind below covers every pending chord, so the queued
+    // eval stops here and does not start another one while tearing down.
+    unbindProcess.running = false
     soundStart.stop()
     soundPlayer.running = false
     root.releaseSound = ""
@@ -2002,10 +2468,18 @@ Item {
     var unbindScript = Model.unbindScript(unbindTeardown)
     if (unbindScript !== "") Quickshell.execDetached(["hyprctl", "eval", unbindScript])
     // Teardown only touches the mic if the service was managing it, and uses
-    // the same close plan as Toggle off and a release (N-M4).
-    if (root.settingsReady) {
-      var mute = Model.muteScript(root.closePlan(), true)
-      if (mute !== "") root.execTeardownMute(mute)
+    // the same close plan as Toggle off and a release (N-M4). A queued open
+    // was never resolved, so resolve the plan first; the script then re-checks
+    // each name inside the shell, on both runs (L3/L4). managed keeps the mute
+    // when widgetGone already cleared settingsReady and the close setter was
+    // killed before its wpctl ran (H1).
+    if (root.settingsReady || root.managed) {
+      var teardownPairs = Model.resolveTargets(
+        Model.unionPairs(root.closePlan(), teardownOpens),
+        root.currentInputEntries(), true).send
+      var mute = Model.muteScript(teardownPairs, true)
+      if (mute !== "")
+        root.execTeardownMute(mute, teardownPairs)
     }
     // The teardown mute has been issued for everything opened; nothing will be
     // reopened afterwards.

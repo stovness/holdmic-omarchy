@@ -221,6 +221,30 @@ function settingsKey(settings) {
   })
 }
 
+// Settings arrive as copies. On the 4.5.0 shell the plugin's own shell copy
+// (shell.barConfig) lags one shell.json write behind, while the widget's
+// onSettingsChanged hands the fresh entry; the N-1 push always arrives before
+// the widget's N, so the handed copy is in write order and is applied as
+// given. Re-reading the shell copy outside that event would apply N-1 after N
+// and revert (H1).
+//
+// Whether an entry is a new intent, and whether the mode or the target changed
+// specifically. shell.json can reach a service as one coalesced update, as a
+// re-emitted copy of an entry that says the same thing, or (when a writer
+// mutates the entry in place) as the object the service already holds, so the
+// fields decide, never object identity or a key the caller happened to store.
+// A mode or target change must close what the old one opened while the old
+// values are still in force (D3).
+function intentChange(previous, entry) {
+  var before = normalize(previous)
+  var after = normalize(entry)
+  return {
+    changed: settingsKey(previous) !== settingsKey(entry),
+    modeChanged: before.mode !== after.mode,
+    targetChanged: before.muteTarget !== after.muteTarget
+  }
+}
+
 // ---- sounds ---------------------------------------------------------------
 //
 // A sound belongs to a user-driven transition, once that transition is
@@ -477,6 +501,199 @@ function entryLive(entries, id, name) {
   return String(entry.name || "") === String(name || "")
 }
 
+// ---- mute targets -------------------------------------------------------
+//
+// A queued change carries the id and the node name it was decided for, never a
+// bare id: PipeWire reuses object ids, so an id alone says nothing about which
+// source the change was meant for. Plain ids are still accepted for callers
+// that never had a name to give.
+function targetPair(value) {
+  if (value && typeof value === "object") {
+    var id = Number(value.id)
+    if (!isFinite(id) || id <= 0 || Math.floor(id) !== id) return null
+    var text = value.name
+    return { id: id, name: text === undefined || text === null ? "" : String(text) }
+  }
+  var num = Number(value)
+  if (!isFinite(num) || num <= 0 || Math.floor(num) !== num) return null
+  return { id: num, name: "" }
+}
+
+// Normalised targets, in order, without duplicates.
+function asPairs(value) {
+  var list = Array.isArray(value) ? value : []
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var pair = targetPair(list[i])
+    if (!pair) continue
+    var dup = false
+    for (var j = 0; j < out.length; j++)
+      if (out[j].id === pair.id && out[j].name === pair.name) { dup = true; break }
+    if (!dup) out.push(pair)
+  }
+  return out
+}
+
+// Ids named from the entries they were decided against, falling back to a
+// record of names for ids the listing no longer carries.
+function namedPairs(ids, entries, names) {
+  var list = unionIds(ids, [])
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var id = list[i]
+    var entry = liveEntry(entries, id)
+    var name = entry ? String(entry.name || "") : ""
+    if (name === "" && names && names[id] !== undefined) name = String(names[id] || "")
+    out.push({ id: id, name: name })
+  }
+  return out
+}
+
+function pairIds(pairs) {
+  var list = asPairs(pairs)
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (out.indexOf(list[i].id) === -1) out.push(list[i].id)
+  return out
+}
+
+// Pairs in order, first pair for an id wins: one wpctl change per id.
+function uniquePairs(pairs) {
+  var list = asPairs(pairs)
+  var out = []
+  var taken = []
+  for (var i = 0; i < list.length; i++) {
+    if (taken.indexOf(list[i].id) !== -1) continue
+    taken.push(list[i].id)
+    out.push(list[i])
+  }
+  return out
+}
+
+function unionPairs(first, second) {
+  var out = asPairs(first)
+  var more = asPairs(second)
+  for (var i = 0; i < more.length; i++) {
+    var dup = false
+    for (var j = 0; j < out.length; j++)
+      if (out[j].id === more[i].id && out[j].name === more[i].name) { dup = true; break }
+    if (!dup) out.push(more[i])
+  }
+  return out
+}
+
+function withoutPairIds(pairs, remove) {
+  var list = asPairs(pairs)
+  var drop = unionIds(remove, [])
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (drop.indexOf(list[i].id) === -1) out.push(list[i])
+  return out
+}
+
+// The ids in pairs that are also in keep, keeping the pair's name.
+function pairSubset(pairs, keep) {
+  var list = asPairs(pairs)
+  var wanted = unionIds(keep, [])
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (wanted.indexOf(list[i].id) !== -1) out.push(list[i])
+  return out
+}
+
+function idForName(sources, name) {
+  var wanted = String(name || "")
+  if (wanted === "") return 0
+  var list = Array.isArray(sources) ? sources : []
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry || String(entry.name || "") !== wanted) continue
+    var id = Number(entry.id)
+    if (isFinite(id) && id > 0 && Math.floor(id) === id) return id
+  }
+  return 0
+}
+
+// The last word before wpctl: a target is acted on only while its id still
+// names the source the change was decided for. An unmute whose id has gone or
+// now names a different source is dropped, so a reused id can never open a
+// stranger. A mute still has to reach the mic it meant, so it follows the name
+// to that source's new id; when the source is gone too, the mute is dropped
+// rather than sent to whatever holds the old id. A pair with no name has only
+// its id: an unmute is dropped, and a mute keeps the id only while the current
+// entry has no name either (L5). A named mute whose id the view does not carry
+// at all, or carries without a name yet, is kept, because neither is proof the
+// node went or changed hands, and the shell re-checks the name before every
+// set-mute (D3/D4). An id the view does not carry is still sent when named: a
+// lagging node view is not proof the source went (M1), and how to retry the
+// failure is decided after the result instead (staleIdPairs).
+function resolveTargets(pairs, sources, muted) {
+  var list = asPairs(pairs)
+  var send = []
+  var drop = []
+  for (var i = 0; i < list.length; i++) {
+    var pair = list[i]
+    var entry = liveEntry(sources, pair.id)
+    var entryName = entry ? String(entry.name || "") : ""
+    if (entry && pair.name !== "" && entryName === pair.name) {
+      send.push({ id: pair.id, name: pair.name })
+      continue
+    }
+    if (entry && pair.name === "" && entryName === "") {
+      send.push({ id: pair.id, name: "" })
+      continue
+    }
+    if (muted !== true) {
+      drop.push(pair)
+      continue
+    }
+    // Only a named mute can follow its name to a new id. An unnamed mute has
+    // nothing to follow, so it is dropped rather than sent to a reused id.
+    var target = pair.name === "" ? 0 : idForName(sources, pair.name)
+    if (target > 0) {
+      send.push({ id: target, name: pair.name })
+      continue
+    }
+    // Neither a missing id nor an entry without a name says the id changed
+    // hands: the node list is often partial or half populated right after a
+    // PipeWire or WirePlumber restart, and that is exactly when a close or an
+    // idle mute must still run. A named pair is sent as recorded and the
+    // shell proves the name just before set-mute; a vanished or renamed id
+    // fails or skips there and is handled by the normal retry (M1/D4). An id
+    // the view carries under a different name belongs to another node now:
+    // never mute that one from a stale pair.
+    if ((entry === null || entryName === "") && pair.name !== "") {
+      send.push({ id: pair.id, name: pair.name })
+      continue
+    }
+    drop.push(pair)
+  }
+  // One wpctl set per id: the first target that reaches an id owns it.
+  var out = []
+  var taken = []
+  for (var n = 0; n < send.length; n++) {
+    if (taken.indexOf(send[n].id) !== -1) continue
+    taken.push(send[n].id)
+    out.push(send[n])
+  }
+  return { send: out, drop: drop }
+}
+
+// The result-time node view check, after wpctl has answered: a failed pair
+// whose id is not a live node has nothing for the next pass to retry, because
+// the setup script recreates the sources under new ids. The caller keeps such
+// a pair pending by name and arms neither the id retry nor the enforce retry,
+// while still having sent the mute: a lagging node view is not proof the
+// source went (M1), so the send happens and the script's own name check
+// decides what reaches PipeWire.
+function staleIdPairs(pairs, nodes) {
+  var list = asPairs(pairs)
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (liveEntry(nodes, list[i].id) === null) out.push(list[i])
+  return out
+}
+
 // What existed at the toggle press: ids and stable node names. A reconnect
 // with a new id keeps its name, so it is still the same input.
 function identityOf(entries) {
@@ -527,15 +744,24 @@ function freshInputs(knownIds, knownNames, entries) {
 // The book a toggle session keeps. Empty is also the safe state: no known
 // inputs, nothing opened, and the hotplug guard open. parkedNames are mics
 // HoldMic muted as a former default, waiting to be the default again.
-// lostOpenedNames are opened mics whose node went away, waiting to reconnect.
+// lostOpenedPairs are opened mics whose node went away, kept as { id, name }
+// so a close still has a target even when the current view has lost them.
+// pendingMutes are pairs whose mute failed while the view could not show them,
+// kept as { id, name } until a later device change while idle retries them by
+// name or a mute confirms them (L1).
+// uncertainPairs are unmutes that failed or timed out but may have landed:
+// kept as { id, name } while the node still carries that name, so a close
+// mutes them, but never counted as confirmed ownership.
 function emptyBook() {
   return {
     knownIds: [],
     knownNames: [],
     openedIds: [],
     openedNames: {},
+    uncertainPairs: [],
     parkedNames: [],
-    lostOpenedNames: [],
+    lostOpenedPairs: [],
+    pendingMutes: [],
     ready: true
   }
 }
@@ -564,15 +790,134 @@ function withoutName(list, name) {
   return out
 }
 
+// A name lost before a close is kept with its last known id, not as a bare
+// name: a partial view cannot prove the node went, and an id plus a name is a
+// close target the shell can check (M1). One entry per name; a later sighting
+// of the same name replaces the id with the most recent one.
+function lostAdd(lost, id, name) {
+  var wanted = String(name || "")
+  var num = Number(id)
+  var out = []
+  var list = asPairs(lost)
+  if (wanted === "" || !(num > 0) || Math.floor(num) !== num) return list
+  var found = false
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].name !== wanted) {
+      out.push(list[i])
+      continue
+    }
+    if (!found) out.push({ id: num, name: wanted })
+    found = true
+  }
+  if (!found) out.push({ id: num, name: wanted })
+  return out
+}
+
+function lostHas(lost, name) {
+  var wanted = String(name || "")
+  if (wanted === "") return false
+  var list = asPairs(lost)
+  for (var i = 0; i < list.length; i++)
+    if (list[i].name === wanted) return true
+  return false
+}
+
+function lostWithout(lost, name) {
+  var wanted = String(name || "")
+  var out = []
+  var list = asPairs(lost)
+  for (var i = 0; i < list.length; i++)
+    if (list[i].name !== wanted) out.push(list[i])
+  return out
+}
+
+// A close or release mute can fail for a pair the view does not show at all,
+// which is what a PipeWire core restart looks like: the mute never reached the
+// source, and once the pair is out of the record no id-based retry chases it.
+// Keep it as a pending idle mute instead. The next device change while idle
+// looks the recorded name up in the fresh view and mutes whatever carries it,
+// through resolveTargets and the in-script check, so a mic that came back under
+// a new id is still covered (L1). Only an action that owns the mute this way
+// may leave a pending pair: idle enforcement re-derives its targets from the
+// current intent, so a failed enforcement mute is not one (L2). The list is
+// bounded: the oldest name goes when it overflows, so a mic that never returns
+// cannot grow it for the whole session.
+var PENDING_MUTE_LIMIT = 8
+
+function pendingAdd(pending, id, name) {
+  var list = lostAdd(pending, id, name)
+  if (list.length > PENDING_MUTE_LIMIT)
+    list = list.slice(list.length - PENDING_MUTE_LIMIT)
+  return list
+}
+
+// What an idle device change owes a mute. A recorded name the fresh view
+// carries is resolved to the id that carries it now and kept until a mute
+// confirms it. A name the view does not carry proves nothing while the core is
+// coming back: a partial listing is exactly what a restart looks like, so the
+// pair stays pending. Only a view that carries the recorded id under another
+// name proves the node the mute failed for is gone, and only that drops it.
+function pendingIdlePairs(pending, entries) {
+  var list = asPairs(pending)
+  var view = Array.isArray(entries) ? entries : []
+  var out = []
+  var keep = []
+  for (var i = 0; i < list.length; i++) {
+    var pair = list[i]
+    if (pair.name === "") continue
+    var id = idForName(view, pair.name)
+    if (id > 0) {
+      var next = { id: id, name: pair.name }
+      out.push(next)
+      keep.push(next)
+      continue
+    }
+    var entry = liveEntry(view, pair.id)
+    var entryName = entry ? String(entry.name || "") : ""
+    if (entryName !== "" && entryName !== pair.name) continue
+    keep.push(pair)
+  }
+  return { pairs: uniquePairs(out), pending: keep }
+}
+
+// The book after a device change while idle, plus the pending pairs it owes a
+// mute now. The caller runs them as one silent mute action; the guards every
+// other mute runs (idle state, resolveTargets, the in-script check) still
+// apply at dispatch.
+function bookAfterIdleDevice(book, entries) {
+  var plan = pendingIdlePairs(book.pendingMutes, entries)
+  return {
+    book: bookWith(book, book.knownIds, book.knownNames, book.openedIds,
+      book.openedNames, book.ready, book.parkedNames, book.lostOpenedPairs,
+      book.uncertainPairs, plan.pending),
+    pairs: plan.pairs
+  }
+}
+
+// Keep a muted pair whose id has just left the node view as a pending name.
+// Nothing was sent, so there is no result to learn from; the name is the only
+// identity the next view can resolve (bounded by pendingAdd).
+function bookAddPending(book, pairs) {
+  var list = asPairs(pairs)
+  var pending = asPairs(book.pendingMutes)
+  for (var i = 0; i < list.length; i++)
+    if (list[i].name !== "") pending = pendingAdd(pending, list[i].id, list[i].name)
+  return bookWith(book, book.knownIds, book.knownNames, book.openedIds,
+    book.openedNames, book.ready, book.parkedNames, book.lostOpenedPairs,
+    book.uncertainPairs, pending)
+}
+
 function bookWith(book, knownIds, knownNames, openedIds, openedNames, ready,
-    parkedNames, lostOpenedNames) {
+    parkedNames, lostOpenedPairs, uncertainPairs, pendingMutes) {
   return {
     knownIds: knownIds,
     knownNames: knownNames,
     openedIds: openedIds,
     openedNames: openedNames,
+    uncertainPairs: asPairs(uncertainPairs),
     parkedNames: parkedNames,
-    lostOpenedNames: lostOpenedNames,
+    lostOpenedPairs: asPairs(lostOpenedPairs),
+    pendingMutes: asPairs(pendingMutes),
     ready: ready
   }
 }
@@ -583,132 +928,231 @@ function toggleOpenIds(entries, target, defaultId) {
   return inputIds(entries)
 }
 
+// An open that resolveTargets could not place is retried from the fresh view,
+// not from the pairs frozen when it was decided (L1). A toggle-on or
+// push-to-talk retry re-derives what the mode and target open now, limited to
+// the ids that were dropped or the input that is the default now: a default
+// change or a narrower target is honoured, and an id that is not in the view
+// is not opened. Names come from the fresh entries, so an input that had no
+// name at the first attempt can be opened under the name it has now.
+//
+// A hotplug retry is different: the hotplug derivation decides which inputs
+// are new, and the current default is not necessarily one of them. Adding it
+// would reopen a default the user muted outside HoldMic (M3). The candidates
+// are only the opens that were dropped, matched to the fresh view by id or by
+// the name they were decided for, so the {id, ""} case still resolves.
+function openRetryPairs(dropped, entries, names, target, defaultId, hotplug) {
+  var candidates = toggleOpenIds(entries, target, defaultId)
+  if (hotplug === true) {
+    var out = []
+    var list = asPairs(dropped)
+    for (var i = 0; i < list.length; i++) {
+      var pair = list[i]
+      var entry = liveEntry(entries, pair.id)
+      if (entry && (pair.name === "" || String(entry.name || "") === pair.name)) {
+        out.push({ id: pair.id, name: String(entry.name || "") })
+        continue
+      }
+      var id = pair.name === "" ? 0 : idForName(entries, pair.name)
+      if (id > 0) out.push({ id: id, name: pair.name })
+    }
+    return uniquePairs(pairSubset(out, candidates))
+  }
+  var wanted = unionIds(pairIds(dropped), [defaultId])
+  return namedPairs(keepIds(candidates, wanted), entries, names)
+}
+
+// Record an unmute that wpctl confirmed under this exact id and name. One that
+// never reached the source is not recorded at all.
+function bookOpenPairs(book, pairs) {
+  var list = asPairs(pairs)
+  if (list.length === 0) return book
+  var opened = unionIds(book.openedIds, [])
+  var names = copyNameMap(book.openedNames)
+  var lost = asPairs(book.lostOpenedPairs)
+  for (var i = 0; i < list.length; i++) {
+    if (opened.indexOf(list[i].id) === -1) opened.push(list[i].id)
+    if (list[i].name !== "" || names[list[i].id] === undefined)
+      names[list[i].id] = list[i].name
+    // A confirmed open is not a lost name any more.
+    if (list[i].name !== "") lost = lostWithout(lost, list[i].name)
+  }
+  return bookWith(book, book.knownIds, book.knownNames, opened, names, book.ready,
+    book.parkedNames, lost, withoutPairIds(book.uncertainPairs, pairIds(list)),
+    book.pendingMutes)
+}
+
 // Record an unmute decision. The name is kept with the id so a later close can
 // prove the id still belongs to that node.
 function bookOpen(book, entries, ids) {
   var opened = unionIds(book.openedIds, ids)
   var names = copyNameMap(book.openedNames)
+  var lost = asPairs(book.lostOpenedPairs)
   var wanted = unionIds(ids, [])
   for (var i = 0; i < wanted.length; i++) {
     var entry = liveEntry(entries, wanted[i])
-    if (entry) names[wanted[i]] = String(entry.name || "")
+    if (!entry) continue
+    names[wanted[i]] = String(entry.name || "")
+    if (names[wanted[i]] !== "") lost = lostWithout(lost, names[wanted[i]])
   }
   return bookWith(book, book.knownIds, book.knownNames, opened, names, book.ready,
-    book.parkedNames, book.lostOpenedNames)
+    book.parkedNames, lost,
+    withoutPairIds(book.uncertainPairs, wanted), book.pendingMutes)
 }
 
 // Park the opened record to the ids whose node is still the same live node.
 // Liveness is node based, not membership based: a narrower listing must never
 // make a close forget something HoldMic opened. A name whose node went is kept
-// so a reconnect with a new id is recorded again (L2).
+// as a { id, name } lost target so a reconnect with a new id is still muted at
+// the next close (L2). An empty view proves nothing (it is what a PipeWire
+// restart or a not-yet-loaded node list looks like), so the record is left
+// alone then; a populated view is authoritative. Only a close or a mute or
+// unmute result prunes: a device or default event may see a partial view, and
+// moving entries out of the record on that view is what reopens a mic (M1).
 function bookPrune(book, live) {
+  if (!Array.isArray(live) || live.length === 0) return book
   var ids = []
   var names = {}
-  var lost = copyList(book.lostOpenedNames)
+  var lost = asPairs(book.lostOpenedPairs)
   for (var i = 0; i < book.openedIds.length; i++) {
     var id = book.openedIds[i]
     var name = book.openedNames[id]
     if (!entryLive(live, id, name)) {
-      if (name !== "" && lost.indexOf(name) === -1) lost.push(name)
+      lost = lostAdd(lost, id, name)
       continue
     }
     ids.push(id)
     names[id] = name
   }
+  // An uncertain open is pruned by the same rule: only a node still carrying
+  // the name the unmute was sent for may keep it. A name whose node has gone
+  // becomes a lost close target, so a reconnect is adopted and muted at close.
+  var uncertain = []
+  var pending = asPairs(book.uncertainPairs)
+  for (var u = 0; u < pending.length; u++) {
+    var pair = pending[u]
+    if (entryLive(live, pair.id, pair.name)) {
+      uncertain.push(pair)
+      continue
+    }
+    lost = lostAdd(lost, pair.id, pair.name)
+  }
   return bookWith(book, book.knownIds, book.knownNames,
-    unionIds(ids, []), names, book.ready, book.parkedNames, lost)
+    unionIds(ids, []), names, book.ready, book.parkedNames, lost, uncertain,
+    book.pendingMutes)
 }
 
 // An opened input that went away and came back with a new id: record it under
 // the new id without unmuting it, so the next close still mutes it (L2). Its
-// name leaves lostOpenedNames once a matching entry is back.
+// name leaves lostOpenedPairs once a matching entry is back.
 function bookAdoptLost(book, entries) {
-  var lost = copyList(book.lostOpenedNames)
+  var lost = asPairs(book.lostOpenedPairs)
   var ids = []
   var list = Array.isArray(entries) ? entries : []
   for (var i = 0; i < list.length; i++) {
     var entry = list[i]
     if (!entry) continue
     var name = String(entry.name || "")
-    if (name === "" || lost.indexOf(name) === -1) continue
+    if (!lostHas(lost, name)) continue
     var id = Number(entry.id)
     if (!(id > 0)) continue
     // PipeWire reuses object ids, so an id says nothing about whether this is
     // the same node that went away: the reconnected mic often gets its old id
     // back. A name is adopted only while this entry is live and not already
     // opened; a stale name cannot leak into a later session because the press
-    // clears lostOpenedNames.
+    // clears lostOpenedPairs.
     if (book.openedIds.indexOf(id) === -1) ids.push(id)
-    lost = withoutName(lost, name)
+    lost = lostWithout(lost, name)
   }
   var next = book
   if (ids.length > 0) next = bookOpen(next, entries, ids)
   return bookWith(next, next.knownIds, next.knownNames, next.openedIds,
-    next.openedNames, next.ready, next.parkedNames, lost)
+    next.openedNames, next.ready, next.parkedNames, lost,
+    next.uncertainPairs, next.pendingMutes)
 }
 
 // A toggle press snapshots the inputs that exist now and closes the hotplug
 // guard until the open has run. The opened record is kept until a mute
-// confirms, never reset here. A new press forgets what it parked.
+// confirms, never reset here. A new press forgets what it parked and what it
+// lost: neither is a target of this gesture. A pending idle mute survives,
+// because its last mute failed and a press does not prove it landed (L1).
 function bookTogglePress(book, entries) {
   var ident = identityOf(entries)
   return bookWith(book, ident.ids, ident.names,
     unionIds(book.openedIds, []), copyNameMap(book.openedNames), false,
-    [], [])
+    [], [], book.uncertainPairs, book.pendingMutes)
+}
+
+// A push-to-talk press starts a new gesture just as a toggle press does: a
+// name lost in an earlier one is not a close target of this release (L1). A
+// pending idle mute is not that kind of lost name: it stays until a mute of it
+// confirms (L1).
+function bookClearLost(book) {
+  if (asPairs(book.lostOpenedPairs).length === 0) return book
+  return bookWith(book, book.knownIds, book.knownNames, book.openedIds,
+    book.openedNames, book.ready, book.parkedNames, [], book.uncertainPairs,
+    book.pendingMutes)
 }
 
 function bookMarkReady(book) {
   if (book.ready === true) return book
   return bookWith(book, book.knownIds, book.knownNames,
     book.openedIds, book.openedNames, true, book.parkedNames,
-    book.lostOpenedNames)
+    book.lostOpenedPairs, book.uncertainPairs, book.pendingMutes)
 }
 
 // A device change while toggle is on: the snapshot grows by every input that
 // is seen, whatever the target, and a genuinely new input is opened only when
 // every input is a target. While the toggle-on open is still running the book
 // is left alone, so a device that appears in that window is opened after it.
+// The live view is not trusted here: a partial view during a PipeWire restart
+// is not proof that an opened input went, so the record is only pruned at a
+// close or a mute or unmute result (M1).
 function bookAfterDevice(book, entries, live, mode, toggleOn, target) {
-  var still = { book: book, openIds: [] }
+  var still = { book: book, openIds: [], openPairs: [] }
   if (!toggleOpenNeeded(mode, toggleOn) || book.ready !== true) return still
-  var next = bookAdoptLost(bookPrune(book, live), entries)
+  var next = bookAdoptLost(book, entries)
   var fresh = freshInputs(next.knownIds, next.knownNames, entries)
   var ident = identityMerge(next.knownIds, next.knownNames, entries)
   next = bookWith(next, ident.ids, ident.names,
     next.openedIds, next.openedNames, true, next.parkedNames,
-    next.lostOpenedNames)
-  var open = target === "allInputs" ? inputIds(fresh) : []
-  if (open.length > 0) next = bookOpen(next, entries, open)
-  return { book: next, openIds: open }
+    next.lostOpenedPairs, next.uncertainPairs, next.pendingMutes)
+  // The open carries the pairs it means to open; the record gains them only
+  // when the unmute confirms (rule 3).
+  var openIds = target === "allInputs" ? inputIds(fresh) : []
+  var openPairs = namedPairs(openIds, entries, next.openedNames)
+  return { book: next, openIds: openIds, openPairs: openPairs }
 }
 
 // A default-source change while toggle is on. With every input as target it is
 // an ordinary device change. With the default as target the former default is
 // muted (it is not the target any more) and stays in the record until that
-// mute confirms. A newly appeared device that becomes the target follows the
-// toggle and opens (rule 3); a device that was already known keeps its mute,
-// unless HoldMic itself parked it with a forced mute, in which case the way
-// back reopens it (L1).
+// mute confirms. A routing change is not a request to talk: a default that is
+// live joins the record so a later close still covers it, and a default that is
+// muted keeps its mute, whether it was already known or not (M2). Only a name
+// HoldMic itself parked with a forced mute reopens on the way back (L1). Like a
+// device change, it does not prune the record against a view that may be
+// partial (M1).
 function bookAfterDefault(book, entries, live, oldId, oldName, newId, mode, toggleOn, target) {
-  var still = { book: book, openIds: [], muteIds: [], parkMute: false }
+  var still = { book: book, openIds: [], openPairs: [], muteIds: [], mutePairs: [],
+    parkMute: false }
   var newNum = Number(newId)
   if (!(isFinite(newNum) && newNum > 0 && Math.floor(newNum) === newNum)) return still
   if (!toggleOpenNeeded(mode, toggleOn) || book.ready !== true) return still
-  var next = bookAdoptLost(bookPrune(book, live), entries)
+  var next = bookAdoptLost(book, entries)
   var knownIds = next.knownIds
   var knownNames = next.knownNames
   var fresh = freshInputs(knownIds, knownNames, entries)
   var ident = identityMerge(knownIds, knownNames, entries)
   next = bookWith(next, ident.ids, ident.names,
     next.openedIds, next.openedNames, true, next.parkedNames,
-    next.lostOpenedNames)
+    next.lostOpenedPairs, next.uncertainPairs, next.pendingMutes)
   var open = []
   var mute = []
   var parkMute = false
   if (target === "defaultInput") {
     var entry = liveEntry(entries, newNum) || { id: newNum, name: "" }
     var entryName = String(entry.name || "")
-    var wasKnown = inputKnown(knownIds, knownNames, entry)
     var isParked = entryName !== "" && next.parkedNames.indexOf(entryName) !== -1
     if (isParked) {
       // A former default HoldMic muted comes back when it is the target
@@ -716,18 +1160,18 @@ function bookAfterDefault(book, entries, live, oldId, oldName, newId, mode, togg
       open = [newNum]
       next = bookWith(next, next.knownIds, next.knownNames,
         next.openedIds, next.openedNames, next.ready,
-        withoutName(next.parkedNames, entryName), next.lostOpenedNames)
+        withoutName(next.parkedNames, entryName), next.lostOpenedPairs,
+        next.uncertainPairs, next.pendingMutes)
     } else if (next.openedIds.indexOf(newNum) === -1) {
-      if (wasKnown !== true) {
-        // A newly appeared device that becomes the target follows the toggle.
-        open = [newNum]
-      } else if (entry.muted !== true) {
-        // An input that already existed keeps its own mute; when it is live it
-        // joins the record so a later close still covers it.
+      if (entry.muted !== true) {
+        // Live when it became the target: it joins the record without an
+        // unmute, so a later close still covers it.
         next = bookOpen(next, entries, [newNum])
       }
+      // A muted default is left exactly as it is. Its mute is not HoldMic's
+      // unless the name is parked, so neither the node event nor the default
+      // change may open it: the same plug must not open on signal order (M2).
     }
-    if (open.length > 0) next = bookOpen(next, entries, open)
     var oldNum = Number(oldId)
     if (oldNum > 0 && oldNum !== newNum && entryLive(live, oldNum, oldName)) {
       mute = [oldNum]
@@ -738,54 +1182,157 @@ function bookAfterDefault(book, entries, live, oldId, oldName, newId, mode, togg
     }
   } else {
     open = inputIds(fresh)
-    if (open.length > 0) next = bookOpen(next, entries, open)
   }
-  return { book: next, openIds: open, muteIds: mute, parkMute: parkMute }
+  // A decided open or mute is carried with the name it was decided for; the
+  // record follows only once wpctl confirms (rule 3).
+  var openPairs = namedPairs(open, entries, next.openedNames)
+  var muteNames = copyNameMap(next.openedNames)
+  if (String(oldName || "") !== "") muteNames[Number(oldId)] = String(oldName)
+  var mutePairs = namedPairs(mute, entries, muteNames)
+  return { book: next, openIds: open, openPairs: openPairs, muteIds: mute,
+    mutePairs: mutePairs, parkMute: parkMute }
 }
 
 // The one close: every live input when all inputs are the target, otherwise
-// the default plus every id the session still has open. The record is pruned
-// to ids that are still the same live node first, so a vanished id can never
-// reach wpctl (and never hit a reused id later).
-function bookClose(book, entries, live, target, defaultId) {
+// the default, plus every id the session still has open, plus every uncertain
+// open (an unmute that may have landed), every lost close target and every
+// pending idle mute the view can name. The record is pruned for what comes
+// next, but the plan is built from the record as it was: a mode or target
+// change must mute everything this session opened or attempted even when the
+// live view has lost part of it for a moment, as it does during a PipeWire
+// restart (D3).
+//
+// ownOnly is the idle close: with no toggle on, no key held and no release
+// pending, target membership is not HoldMic's. It would mute an input the user
+// unmuted by hand and HoldMic never opened, so the plan is built from the
+// record, the pending mutes and the caller's in-flight opens alone (L1).
+//
+// A target by membership is named from the live view, which is the source that
+// is there now. Everything else is named from the record, never from the view:
+// an id that PipeWire reused for a stranger must not be renamed and muted
+// (M2). resolveTargets then follows the recorded name to the source's id now,
+// keeps an id the view lacks for the in-script check to prove (M1), or drops
+// an id the view carries under another name. A recorded and an attempted pair
+// can share an id under different names, so the plan keeps both and lets the
+// name resolve decide; resolveTargets and the script keep one change per id,
+// the membership target first.
+function bookClose(book, entries, live, target, defaultId, ownOnly) {
   var next = bookPrune(book, live)
-  var ids = target === "defaultInput" ? unionIds([defaultId], []) : inputIds(entries)
-  return { book: next, ids: unionIds(ids, next.openedIds) }
+  var ids = ownOnly === true ? []
+    : (target === "defaultInput" ? unionIds([defaultId], []) : inputIds(entries))
+  var membership = namedPairs(ids, entries, {})
+  var recorded = []
+  for (var i = 0; i < book.openedIds.length; i++) {
+    var id = book.openedIds[i]
+    recorded.push({ id: id, name: String(book.openedNames[id] || "") })
+  }
+  // A pending idle mute is HoldMic's own: it was left by a close, a release,
+  // a forced former default or an earlier flush, so this close owes it a mute
+  // too. The fresh view names the id it carries now (L3).
+  var pendingPlan = pendingIdlePairs(next.pendingMutes, entries)
+  next = bookWith(next, next.knownIds, next.knownNames, next.openedIds,
+    next.openedNames, next.ready, next.parkedNames, next.lostOpenedPairs,
+    next.uncertainPairs, pendingPlan.pending)
+  var plan = unionPairs(membership, unionPairs(recorded,
+    unionPairs(asPairs(book.uncertainPairs), asPairs(book.lostOpenedPairs))))
+  plan = unionPairs(plan, pendingPlan.pairs)
+  return { book: next, ids: pairIds(plan), pairs: plan }
+}
+
+// A confirmed mute only clears the record entry it was sent for: same id and
+// same name. An id that now names a different source is not the entry that was
+// muted, and a mute redirected to a reconnected mic clears that mic instead.
+function muteConfirmed(wanted, ok, id, name) {
+  if (ok.indexOf(id) === -1) return false
+  for (var i = 0; i < wanted.length; i++) {
+    if (wanted[i].id !== id) continue
+    if (wanted[i].name === "" || String(name || "") === wanted[i].name) return true
+  }
+  return false
 }
 
 // A mute result, per id: a confirmed id leaves the record, a vanished one
 // leaves too, and a failed id that is still live stays so the next close tries
 // again. One failure does not throw away the rest. A confirmed forced mute
 // parks its name: HoldMic muted that former default, so the way back opens it
-// (L1).
-function bookAfterMute(book, live, ids, result, park) {
-  var wanted = unionIds(ids, [])
+// (L1). A failed mute whose node the view cannot show is kept as a pending
+// idle mute only for an action that says it owns that mute (pend): a close, a
+// release, a forced former default or the flush. An idle enforcement mute is
+// re-derived from the current intent next time, so it never leaves one (L2).
+function bookAfterMute(book, live, targets, result, park, pend) {
+  var wanted = asPairs(targets)
   var ok = result && Array.isArray(result.ok) ? result.ok : []
+  // Same rule as bookPrune: an empty view cannot prove a node went, so a
+  // failed entry stays in the record for the next close instead of being lost.
+  var viewKnown = Array.isArray(live) && live.length > 0
   var nextIds = []
   var names = {}
-  var lost = copyList(book.lostOpenedNames)
+  var lost = asPairs(book.lostOpenedPairs)
+  var pendingMutes = asPairs(book.pendingMutes)
   var parked = copyList(book.parkedNames)
   for (var i = 0; i < book.openedIds.length; i++) {
     var id = book.openedIds[i]
     var name = book.openedNames[id]
-    var confirmed = wanted.indexOf(id) !== -1 && ok.indexOf(id) !== -1
+    var confirmed = muteConfirmed(wanted, ok, id, name)
     if (confirmed) {
       if (park === true && name !== "" && parked.indexOf(name) === -1)
         parked.push(name)
       continue
     }
     if (!entryLive(live, id, name)) {
-      if (name !== "" && lost.indexOf(name) === -1) lost.push(name)
-      continue
+      if (viewKnown) {
+        lost = lostAdd(lost, id, name)
+        continue
+      }
     }
     nextIds.push(id)
     names[id] = name
   }
+  // An uncertain open this mute confirmed is no longer open. One whose node
+  // has gone becomes a lost close target like an opened entry; one still live
+  // stays until a later mute confirms it.
+  var uncertain = []
+  var pending = asPairs(book.uncertainPairs)
+  for (var u = 0; u < pending.length; u++) {
+    var pendingPair = pending[u]
+    if (muteConfirmed(wanted, ok, pendingPair.id, pendingPair.name)) continue
+    if (!entryLive(live, pendingPair.id, pendingPair.name) && viewKnown) {
+      lost = lostAdd(lost, pendingPair.id, pendingPair.name)
+      continue
+    }
+    uncertain.push(pendingPair)
+  }
+  // A lost name this mute confirmed is no longer a close target (L1): the
+  // mute may have followed the name to a reconnected id, which is the same
+  // mic and was closed by this gesture.
+  for (var w = 0; w < wanted.length; w++)
+    if (ok.indexOf(wanted[w].id) !== -1 && wanted[w].name !== "")
+      lost = lostWithout(lost, wanted[w].name)
+  // A pending idle mute leaves when a mute of it confirms: that is the only
+  // proof the pair is closed, so a press cannot clear it and a name missing
+  // from a partial view cannot either (L1).
+  for (var p = 0; p < wanted.length; p++)
+    if (ok.indexOf(wanted[p].id) !== -1 && wanted[p].name !== "")
+      pendingMutes = lostWithout(pendingMutes, wanted[p].name)
+  // A close or release mute that failed for a pair the view does not show is
+  // kept as a pending idle mute: no live id retries it, and the next device
+  // change while idle looks the recorded name up again (L1). A pair the view
+  // still shows keeps the normal per-id retry instead. Enforcement never adds
+  // one: its targets follow the current target, not a mute that was owed at
+  // an old one (L2).
+  if (pend === true) {
+    for (var f = 0; f < wanted.length; f++) {
+      var failPair = wanted[f]
+      if (failPair.name === "" || ok.indexOf(failPair.id) !== -1) continue
+      if (entryLive(live, failPair.id, failPair.name)) continue
+      pendingMutes = pendingAdd(pendingMutes, failPair.id, failPair.name)
+    }
+  }
   if (park === true) {
     for (var n = 0; n < wanted.length; n++) {
-      var mutedId = wanted[n]
+      var mutedId = wanted[n].id
       if (ok.indexOf(mutedId) === -1) continue
-      var parkedName = String(book.openedNames[mutedId] || "")
+      var parkedName = String(wanted[n].name || book.openedNames[mutedId] || "")
       if (parkedName === "") {
         var entry = liveEntry(live, mutedId)
         parkedName = entry ? String(entry.name || "") : ""
@@ -795,13 +1342,41 @@ function bookAfterMute(book, live, ids, result, park) {
     }
   }
   return bookWith(book, book.knownIds, book.knownNames,
-    unionIds(nextIds, []), names, book.ready, parked, lost)
+    unionIds(nextIds, []), names, book.ready, parked, lost, uncertain,
+    pendingMutes)
 }
 
-// An unmute result never drops a live id: a failed open is still something a
-// close must mute. Only ids whose node has gone are pruned.
-function bookAfterUnmute(book, live) {
-  return bookPrune(book, live)
+// A confirmed pair is recorded as opened under the exact id and name it was
+// sent for. A pair that failed or timed out may still have landed, so it is
+// kept as an uncertain open while the same node carries that name: a close
+// mutes it, but it is never counted as ownership. A confirmed pair drops any
+// uncertain entry for the same id.
+function bookAfterUnmute(book, live, confirmed, uncertain) {
+  var next = bookOpenPairs(bookPrune(book, live), confirmed)
+  return bookAddUncertain(next, live, uncertain)
+}
+
+// Keep failed open pairs as uncertain while the node still carries the name
+// the unmute was sent for. A pair whose node has gone becomes a lost close
+// target, so a reconnect is adopted and muted at the next close. An unnamed
+// pair is no identity (L5) and is not tracked.
+function bookAddUncertain(book, live, pairs) {
+  var list = asPairs(pairs)
+  if (list.length === 0) return book
+  var kept = asPairs(book.uncertainPairs)
+  var lost = asPairs(book.lostOpenedPairs)
+  for (var i = 0; i < list.length; i++) {
+    var pair = list[i]
+    if (pair.name === "") continue
+    if (entryLive(live, pair.id, pair.name)) {
+      kept = unionPairs(kept, [pair])
+      continue
+    }
+    lost = lostAdd(lost, pair.id, pair.name)
+  }
+  return bookWith(book, book.knownIds, book.knownNames, book.openedIds,
+    book.openedNames, book.ready, book.parkedNames, lost, kept,
+    book.pendingMutes)
 }
 
 // Membership plus opened ids that are still live nodes. A mute failure on a
@@ -825,6 +1400,15 @@ function settleEntries(entries, book, live) {
     seen.push(openedId)
     out.push({ id: openedId, name: openedName })
   }
+  // An uncertain open is still a live input for the purposes of a failure
+  // report, even when the listing has collapsed.
+  var pending = asPairs(book.uncertainPairs)
+  for (var u = 0; u < pending.length; u++) {
+    if (seen.indexOf(pending[u].id) !== -1) continue
+    if (!entryLive(live, pending[u].id, pending[u].name)) continue
+    seen.push(pending[u].id)
+    out.push({ id: pending[u].id, name: pending[u].name })
+  }
   return out
 }
 
@@ -838,12 +1422,33 @@ function failedLiveIds(ids, result, entries) {
   return unionIds(out, [])
 }
 
+// The ids a close must try again. A failed set-mute and a skip both leave the
+// input as it was, so the close is not done; the retry re-runs resolveTargets,
+// which follows the name to the source's new id or drops it (M1). A vanished
+// id is filtered out like any other non-live failure.
+function muteRetryIds(ids, result, entries) {
+  var failed = result && Array.isArray(result.failed) ? result.failed : []
+  var skipped = result && Array.isArray(result.skipped) ? result.skipped : []
+  return failedLiveIds(ids, { ok: [], failed: failed.concat(skipped), skipped: [] },
+    entries)
+}
+
 function withoutIds(ids, remove) {
   var list = unionIds(ids, [])
   var drop = unionIds(remove, [])
   var out = []
   for (var i = 0; i < list.length; i++)
     if (drop.indexOf(list[i]) === -1) out.push(list[i])
+  return out
+}
+
+// Ids present in both lists, in the first list's order.
+function keepIds(ids, keep) {
+  var list = unionIds(ids, [])
+  var wanted = unionIds(keep, [])
+  var out = []
+  for (var i = 0; i < list.length; i++)
+    if (wanted.indexOf(list[i]) !== -1) out.push(list[i])
   return out
 }
 
@@ -1297,24 +1902,82 @@ function peakLevel(peak) {
 }
 
 // One shell command changes every id, so a PTT press or release costs a single
-// wpctl start per node and one for the shell itself. A node that vanished
-// mid-loop does not stop the rest.
-function muteScript(ids, muted) {
-  var clean = []
-  var list = Array.isArray(ids) ? ids : []
-  for (var i = 0; i < list.length; i++) {
-    var id = Number(list[i])
-    if (!isFinite(id) || id <= 0 || Math.floor(id) !== id) continue
-    if (clean.indexOf(id) === -1) clean.push(id)
-  }
+// wpctl start per node and one for the shell itself. Each target reaches the
+// shell as a positional id/name pair, never interpolated into the script text,
+// so a node name cannot inject a command. Right before each set-mute the shell
+// proves the id still carries that node.name: an id that changed hands since
+// the last resolve prints "skip" instead of touching the replacement (L4).
+// The name is compared exactly against the node.name line, with the expected
+// name passed through the environment so awk cannot expand it.
+// One wpctl exit per source, reported by id: a shell that exits 0 is not proof
+// that every source changed, only the "ok <id>" line is. timeout kills a wpctl
+// stuck on a stalled PipeWire, so it cannot land later; the C locale keeps any
+// parsed text stable. A failed or empty inspect is a failure, never a skip: the
+// caller retries it, which re-resolves the name to the node's id now (M1).
+function muteScript(pairs, muted) {
+  var clean = uniquePairs(pairs)
   if (clean.length === 0) return ""
-  // One wpctl exit per source, reported by id. A shell that exits 0 is not
-  // proof that every source changed; only the "ok <id>" line is. timeout
-  // kills a wpctl stuck on a stalled PipeWire, so it cannot land later; the C
-  // locale keeps any parsed text stable.
-  return "export LC_ALL=C; status=0; for id in " + clean.join(" ")
-    + "; do if timeout -s KILL 2 wpctl set-mute \"$id\" " + (muted ? "1" : "0")
-    + "; then echo \"ok $id\"; else echo \"fail $id\"; status=1; fi; done; exit $status"
+  return "export LC_ALL=C\n"
+    + "status=0\n"
+    + "while [ $# -gt 0 ]; do\n"
+    + "  id=$1\n"
+    + "  name=$2\n"
+    + "  shift 2\n"
+    + "  inspected=$(timeout -s KILL 1 wpctl inspect \"$id\" 2>/dev/null)"
+    + " || { echo \"fail $id\"; status=1; continue; }\n"
+    + "  [ -n \"$inspected\" ] || { echo \"fail $id\"; status=1; continue; }\n"
+    + "  identity=$(printf '%s\\n' \"$inspected\" | HOLD_NAME=\"$name\" awk '"
+    + "$0 ~ /^[ \\t*]*node[.]name = \"/ { line = $0;"
+    + " sub(/^[ \\t*]*node[.]name = \"/, \"\", line);"
+    + " sub(/\"[ ]*$/, \"\", line);"
+    + " print (line == ENVIRON[\"HOLD_NAME\"] ? \"same\" : \"other\");"
+    + " seen = 1; exit }"
+    + " END { if (!seen) print \"none\" }')\n"
+    + "  if [ -z \"$name\" ]; then\n"
+    + "    [ \"$identity\" = none ] || { echo \"skip $id\"; continue; }\n"
+    + "  elif [ \"$identity\" = other ]; then\n"
+    + "    echo \"skip $id\"\n"
+    + "    continue\n"
+    + "  elif [ \"$identity\" != same ]; then\n"
+    + "    echo \"fail $id\"\n"
+    + "    status=1\n"
+    + "    continue\n"
+    + "  fi\n"
+    + "  if timeout -s KILL 2 wpctl set-mute \"$id\" " + (muted ? "1" : "0") + "; then\n"
+    + "    echo \"ok $id\"\n"
+    + "  else\n"
+    + "    echo \"fail $id\"\n"
+    + "    status=1\n"
+    + "  fi\n"
+    + "done\n"
+    + "exit $status"
+}
+
+// The positional arguments for a muteScript run: an argv[0] placeholder, then
+// id/name pairs in the same order the script will read them. Names are
+// arguments, never script text.
+function muteArgv(pairs) {
+  var clean = uniquePairs(pairs)
+  var out = ["holdmic"]
+  for (var i = 0; i < clean.length; i++) {
+    out.push(String(clean[i].id))
+    out.push(clean[i].name)
+  }
+  return out
+}
+
+// The argv for a muteScript run: a whole-script timeout, `sh -c`, an optional
+// leading sleep for the teardown rerun, then the positional id/name args.
+function muteCommand(script, pairs, timeoutSeconds, delayMs) {
+  var limit = Number(timeoutSeconds)
+  if (!isFinite(limit) || limit <= 0) limit = 3
+  var delay = Number(delayMs)
+  var prefix = isFinite(delay) && delay > 0 ? "sleep " + (delay / 1000) + "; " : ""
+  var command = ["timeout", "-s", "KILL", String(Math.floor(limit)), "sh", "-c",
+    prefix + script]
+  var args = muteArgv(pairs)
+  for (var i = 0; i < args.length; i++) command.push(args[i])
+  return command
 }
 
 // An untyped audio input: Quickshell could not type it, so it has no
@@ -1402,20 +2065,35 @@ function bindPresentJson(text, chord, description, ipc) {
 
 // Which requested ids wpctl confirmed. An id with no "ok <id>" line failed,
 // whatever the shell's overall exit code was.
+// A skip line means the shell inspected the id and found it carrying a
+// different node.name, so no set-mute ran. An unmute is not retried to that id
+// (the caller keeps it as an uncertain open); a mute is retried so
+// resolveTargets can follow the name to the source's id now (M1). A failed or
+// empty inspect is reported as a failure, never as a skip.
 function parseMuteResults(text, ids) {
   var wanted = Array.isArray(ids) ? ids : []
   var ok = []
+  var skipped = []
   var lines = String(text || "").split(/\r?\n/)
   for (var i = 0; i < lines.length; i++) {
-    var match = /^ok\s+([0-9]+)\s*$/.exec(lines[i])
-    if (!match) continue
-    var id = parseInt(match[1], 10)
-    if (wanted.indexOf(id) !== -1 && ok.indexOf(id) === -1) ok.push(id)
+    var line = lines[i]
+    var match = /^ok\s+([0-9]+)\s*$/.exec(line)
+    if (match) {
+      var id = parseInt(match[1], 10)
+      if (wanted.indexOf(id) !== -1 && ok.indexOf(id) === -1) ok.push(id)
+      continue
+    }
+    var skip = /^skip\s+([0-9]+)\s*$/.exec(line)
+    if (!skip) continue
+    var skipId = parseInt(skip[1], 10)
+    if (wanted.indexOf(skipId) !== -1 && skipped.indexOf(skipId) === -1)
+      skipped.push(skipId)
   }
   var failed = []
   for (var j = 0; j < wanted.length; j++)
-    if (ok.indexOf(wanted[j]) === -1) failed.push(wanted[j])
-  return { ok: ok, failed: failed }
+    if (ok.indexOf(wanted[j]) === -1 && skipped.indexOf(wanted[j]) === -1)
+      failed.push(wanted[j])
+  return { ok: ok, failed: failed, skipped: skipped }
 }
 
 // Published state after a command: a confirmed ok id takes the intended
@@ -1549,18 +2227,36 @@ if (typeof module !== "undefined") {
     freshInputs: freshInputs,
     emptyBook: emptyBook,
     toggleOpenIds: toggleOpenIds,
+    openRetryPairs: openRetryPairs,
     bookOpen: bookOpen,
+    bookOpenPairs: bookOpenPairs,
     bookPrune: bookPrune,
     bookTogglePress: bookTogglePress,
+    bookClearLost: bookClearLost,
+    pendingIdlePairs: pendingIdlePairs,
+    bookAfterIdleDevice: bookAfterIdleDevice,
+    bookAddPending: bookAddPending,
     bookMarkReady: bookMarkReady,
     bookAfterDevice: bookAfterDevice,
     bookAfterDefault: bookAfterDefault,
     bookClose: bookClose,
     bookAfterMute: bookAfterMute,
     bookAfterUnmute: bookAfterUnmute,
+    bookAddUncertain: bookAddUncertain,
     settleEntries: settleEntries,
     failedLiveIds: failedLiveIds,
+    muteRetryIds: muteRetryIds,
+    namedPairs: namedPairs,
+    asPairs: asPairs,
+    pairIds: pairIds,
+    uniquePairs: uniquePairs,
+    pairSubset: pairSubset,
+    unionPairs: unionPairs,
+    withoutPairIds: withoutPairIds,
+    resolveTargets: resolveTargets,
+    staleIdPairs: staleIdPairs,
     withoutIds: withoutIds,
+    keepIds: keepIds,
     forceMuteIds: forceMuteIds,
     releaseMutes: releaseMutes,
     modeLabel: modeLabel,
@@ -1574,6 +2270,7 @@ if (typeof module !== "undefined") {
     remuteShouldWarn: remuteShouldWarn,
     intentValid: intentValid,
     settingsKey: settingsKey,
+    intentChange: intentChange,
     safeMuteAction: safeMuteAction,
     targetRows: targetRows,
     inputsToMute: inputsToMute,
@@ -1601,6 +2298,8 @@ if (typeof module !== "undefined") {
     normalizeChord: normalizeChord,
     bindConflict: bindConflict,
     muteScript: muteScript,
+    muteArgv: muteArgv,
+    muteCommand: muteCommand,
     parseMuteResults: parseMuteResults,
     applyMuteResults: applyMuteResults,
     bindScript: bindScript,

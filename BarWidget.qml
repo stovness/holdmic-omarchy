@@ -30,6 +30,9 @@ BarWidget {
   // The shell creates the service when the plugin loads and shares it here.
   readonly property var service: bar && bar.shell && typeof bar.shell.serviceFor === "function"
     ? bar.shell.serviceFor(root.moduleName) : null
+  // The service this view registered with, kept so destruction can deregister
+  // even after bar (and with it the service binding) is gone.
+  property var registeredService: null
   readonly property var localSettings: Model.normalize(root.settings)
 
   // The card shows the widget's own settings, which the host refreshes on every
@@ -208,7 +211,9 @@ BarWidget {
   // The spin box owns its value while the user edits it, so reassert it when
   // the setting changes from anywhere else (`omarchy bar set`, another card).
   // The live settings also reach the service here, covering `omarchy bar set`
-  // and hand edits, which never pass through setSettings below.
+  // and hand edits, which never pass through setSettings below. On 4.5.0 the
+  // shell's own push carries N-1 and this handler hands the fresh N, so the
+  // service applies this copy at once (H1).
   //
   // Read the new settings object itself: `localSettings` is a binding, and it
   // has not been re-evaluated yet when this handler runs, so it still holds
@@ -222,7 +227,27 @@ BarWidget {
       root.service.applyEntry(root.serviceEntry(fresh))
   }
 
-  Component.onCompleted: root.volumeDraft = root.soundVolume
+  // The service counts live views: the bar builds one widget per monitor, and
+  // the last one going means the bar no longer hosts HoldMic (L1). bar is
+  // injected after this item completes, so registration follows service.
+  // The bar may inject `settings` before `service`, so onSettingsChanged had
+  // no service to hand the copy to; hand the current one right after the view
+  // is counted (H1).
+  function registerWithService() {
+    if (root.registeredService !== null || !root.service) return
+    if (typeof root.service.widgetAlive !== "function") return
+    root.registeredService = root.service
+    root.service.widgetAlive()
+    if (root.settings && typeof root.service.applyEntry === "function")
+      root.service.applyEntry(root.serviceEntry(Model.normalize(root.settings)))
+  }
+
+  onServiceChanged: root.registerWithService()
+
+  Component.onCompleted: {
+    root.volumeDraft = root.soundVolume
+    root.registerWithService()
+  }
 
   // ---- volume -------------------------------------------------------------
   //
@@ -300,9 +325,11 @@ BarWidget {
   }
 
   // Writes settings back through the shell, which persists the whole entry.
-  // The service is told at once: updateEntryInline only updates the shell's
-  // config, and service.barConfig is not refreshed until some unrelated plugin
-  // event, so waiting for it would leave the old target in place.
+  // updateEntryInline -> persistShellConfig -> pluginsChanged -> syncPluginApis
+  // re-injects barConfig, but on 4.5.0 the service's copy of that push lags one
+  // write. Hand it this one too: it applies the fresh copy at once, so the
+  // pickers, the volume row and the preview never fall back to the previous
+  // value (H1).
   function setSettings(next) {
     if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
     root.bar.shell.updateEntryInline(root.moduleName, next)
@@ -968,6 +995,13 @@ BarWidget {
     if ((root.capturing !== "" || root.checking)
         && root.service && typeof root.service.resumeBinds === "function")
       root.service.resumeBinds()
+    // Tell the service this view is gone. The last live view mutes the
+    // microphone and unbinds the key rather than leaving either live with no
+    // indicator (L1).
+    var registered = root.registeredService
+    if (registered && typeof registered.widgetGone === "function")
+      registered.widgetGone()
+    root.registeredService = null
   }
 
   // While capturing, a click-through surface over the whole output turns the
