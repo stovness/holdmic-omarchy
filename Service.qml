@@ -17,9 +17,11 @@ import "HoldMicModel.js" as Model
 // o.bind_hold) so letting go still fires when the modifier mask changed.
 //
 // Mute state and node ids come from Quickshell's PipeWire model; pactl names
-// the sources it cannot type (a virtual source has no PwNode.audio) and wpctl
-// changes every input in one shell. Every action goes through one queue, so a
-// release that arrives while a press is still applying cannot land before it.
+// the sources it cannot type (a virtual source has no PwNode.audio) and
+// changes mute state by source name in one shell. Mutes may fall back to wpctl
+// by id when pactl is unusable; unmutes never do. Every action goes through one
+// queue, so a release that arrives while a press is still applying cannot land
+// before it.
 Item {
   id: root
   visible: false
@@ -108,10 +110,10 @@ Item {
   property int listFailures: 0
   // Re-mute loop bookkeeping: how often each input was found live while idle,
   // when we warned about it, and how long to hold off before trying again.
-  property var remuteCounts: ({})
-  property var remuteWarned: ({})
+  property var remuteCounts: Object.create(null)
+  property var remuteWarned: Object.create(null)
   // Per input name: epoch ms until the next idle re-mute may run for it (NB-4).
-  property var remuteHolds: ({})
+  property var remuteHolds: Object.create(null)
   // Epoch ms of an orphan pttUp, so a press delivered after its release is
   // recognised as a finished tap and does not open the mic (L1).
   property real orphanUpAt: 0
@@ -368,13 +370,16 @@ Item {
     root.enforceIdle()
   }
 
-  // One whole-script timeout, then a second run after an orphaned wpctl could
-  // have landed (M4/N-M4). The second sleep outlasts the 2 s per-id timeout.
-  // Both runs take the same positional id/name args, so the in-script identity
-  // check runs again on the second attempt.
+  // One derived whole-script timeout per run, then a second run after an
+  // orphaned mute command could have landed (M4/N-M4). The second run includes
+  // the 2.5 s sleep in its derived budget. Both runs take the same positional
+  // id/name/mode args, so the script addresses the same source names again on
+  // the second attempt.
   function execTeardownMute(script, pairs) {
-    Quickshell.execDetached(Model.muteCommand(script, pairs, 3, 0))
-    Quickshell.execDetached(Model.muteCommand(script, pairs, 6, 2500))
+    Quickshell.execDetached(Model.muteCommand(script, pairs,
+      Model.muteTimeoutSeconds(pairs, 0), 0))
+    Quickshell.execDetached(Model.muteCommand(script, pairs,
+      Model.muteTimeoutSeconds(pairs, 2500), 2500))
   }
 
   // Detached unbind of chords that must not survive the current state. The
@@ -983,9 +988,9 @@ Item {
     idleCheckTimer.stop()
     root.nodeRefreshQueued = false
     root.enforceAttempt = 0
-    root.remuteCounts = ({})
-    root.remuteWarned = ({})
-    root.remuteHolds = ({})
+    root.remuteCounts = Object.create(null)
+    root.remuteWarned = Object.create(null)
+    root.remuteHolds = Object.create(null)
     root.toggleOn = false
     // A pending release belongs to the transition the old settings had; the
     // mute it causes is not the user's release any more, so it stays silent.
@@ -1072,16 +1077,16 @@ Item {
     running: root.settingsReady && root.targetMuted && !root.held && !releaseTimer.running
     onTriggered: {
       if (root.tearingDown) return
-      root.remuteCounts = ({})
-      root.remuteWarned = ({})
-      root.remuteHolds = ({})
+      root.remuteCounts = Object.create(null)
+      root.remuteWarned = Object.create(null)
+      root.remuteHolds = Object.create(null)
     }
   }
 
   function noteRemute(ids) {
-    var counts = ({})
-    var warned = ({})
-    var holds = ({})
+    var counts = Object.create(null)
+    var warned = Object.create(null)
+    var holds = Object.create(null)
     for (var k in root.remuteCounts) counts[k] = root.remuteCounts[k]
     for (var w in root.remuteWarned) warned[w] = root.remuteWarned[w]
     for (var h in root.remuteHolds) holds[h] = root.remuteHolds[h]
@@ -1323,7 +1328,7 @@ Item {
   property bool enforceQueued: false
   // name -> muted for every non-monitor source, from the last pactl list.
   // The widget uses it for sources Quickshell cannot type.
-  property var sourceStates: ({})
+  property var sourceStates: Object.create(null)
   // id -> name from the last input listing, so an action can update the
   // untyped sources' published state without another listing.
   property var entryNames: ({})
@@ -1344,7 +1349,7 @@ Item {
       if (!root.intentCurrent(generation)) return
       var entries = root.currentInputEntries()
       var ids = Model.toggleOpenIds(entries, root.muteTarget, root.defaultId())
-      // The record gains the open only once wpctl confirms it (rule 3).
+      // The record gains the open only once the script confirms it (rule 3).
       root.enqueue({ kind: "ids",
         pairs: Model.namedPairs(ids, entries, root.book.openedNames),
         muted: false, retry: false, sound: "press" })
@@ -1571,11 +1576,12 @@ Item {
   }
 
   // An unmute that did not resolve was not proven gone: the node view can be
-  // empty right after startup or a failed listing. Keep the pairs and try
-  // again after a fresh listing, bounded, instead of losing the user's open.
-  // The retry re-derives the open from the fresh view instead of replaying
-  // these pairs (L1); they stay here so a close while the timer waits covers
-  // what was attempted.
+  // empty right after startup or a failed listing. A skipped unmute had no
+  // usable name yet (unnamed or still ambiguous in a lagging view); neither may
+  // unmute by id. Keep the pairs and try again by name after a fresh listing,
+  // bounded, instead of losing the user's open. The retry re-derives the open
+  // from the fresh view instead of replaying these pairs (L1); they stay here
+  // so a close while the timer waits covers what was attempted.
   function deferOpenRetry(pairs, hotplug) {
     if (root.tearingDown || pairs.length === 0) return
     if (root.openRetryGeneration !== root.intentGeneration) {
@@ -1627,7 +1633,9 @@ Item {
     }
     // The last point before dispatch: prove each pair still belongs to the
     // source the change was decided for. A reused id must never open a
-    // stranger, and a mute must still reach the mic it meant (rule 2).
+    // stranger, and a mute must still reach the mic it meant (rule 2). A name
+    // shared by two live sources is marked ambiguous there: the script skips
+    // an unmute of it and mutes an ambiguous pair by its own wpctl id.
     var resolved = Model.resolveTargets(pairs, root.currentInputEntries(),
       muted === true)
     pairs = resolved.send
@@ -1669,17 +1677,22 @@ Item {
     root.setterForce = force === true
     root.setterPark = park === true
     root.setterPend = pend === true
+    root.setterHotplug = hotplug === true
     root.setterHandled = false
     root.setterStreamDone = false
     root.setterExited = false
     root.setterExitCode = -1
     root.setterOutput = ""
     root.setterError = ""
-    // One timeout around the whole set: a stalled wpctl cannot leave the
-    // script (or its children) running past it (M4). The id/name pairs are
-    // positional args, so the script checks identity right before set-mute.
-    setterProcess.command = Model.muteCommand(script, pairs, 3, 0)
+    // One derived timeout around the whole set: a stalled command cannot leave
+    // the script (or its children) running past it, and the budget covers each
+    // target's bounded calls (M4). The id/name/mode triples are positional
+    // args; unmutes address the source name through pactl in one call, and
+    // mutes may fall back to wpctl by id when pactl cannot run.
+    setterProcess.command = Model.muteCommand(script, pairs,
+      Model.muteTimeoutSeconds(pairs, 0), 0)
     setterProcess.running = true
+    setterTimeout.interval = Model.muteTimeoutSeconds(pairs, 0) * 1000 + 1000
     setterTimeout.restart()
   }
 
@@ -1690,6 +1703,7 @@ Item {
   property bool setterForce: false
   property bool setterPark: false
   property bool setterPend: false
+  property bool setterHotplug: false
   property bool setterHandled: true
   property bool setterStreamDone: false
   property bool setterExited: false
@@ -1745,6 +1759,7 @@ Item {
     var wasForced = root.setterForce
     var wasParked = root.setterPark
     var wasPend = root.setterPend
+    var wasHotplug = root.setterHotplug
     var generation = root.setterGeneration
     var sound = root.setterSound
     var result = Model.parseMuteResults(root.setterOutput, ids)
@@ -1753,10 +1768,15 @@ Item {
     var settle = Model.settleEntries(entries, root.book, live)
     // Only a real audio input can be a real failure. An id whose node has gone
     // is dropped from the record instead of being reported or retried (M3).
-    // A close treats a skipped id as a failure to retry: the inspect proved
-    // the id no longer names the source, the mic may still be live, and the
-    // retry re-resolves the name to the source's id now (M1). An open is not
-    // retried to a skipped id; it stays an uncertain open (L4).
+    // A close treats a skipped id as a failure to retry: the source still
+    // needs muting, and the retry re-resolves the name to the source's id now
+    // (M1). A skipped open is not retried by id; it stays an uncertain open
+    // and is re-derived by name after a fresh listing (R23). A wpctl fallback
+    // mute is confirmed only when the script
+    // verifies after the mute that the id still carries the expected name and
+    // is muted: a verified result clears the record, publishes muted and lets
+    // the off sound play. An unverified fallback stays in the retry ids, is
+    // never ok, and cannot clear the record or publish the name as muted.
     var failed = muted
       ? Model.muteRetryIds(ids, result, settle)
       : Model.failedLiveIds(ids, result, settle)
@@ -1766,24 +1786,32 @@ Item {
     // Per id, never all or nothing: confirmed and vanished ids leave the
     // record, failed live ids stay so the next close tries again. Liveness is
     // node based, not the shrunken listing. Only the exact id and name that
-    // wpctl confirmed may touch the record (rule 3).
+    // the script confirmed may touch the record (rule 3).
     if (muted) root.book = Model.bookAfterMute(root.book, live, pairs, result,
       wasParked, wasPend)
     else {
-      // A sent pair that failed, timed out or was skipped by the in-script
-      // check was still an attempted open: keep it as uncertain, never as
-      // ownership (L2/VM). A skipped id is not retried to the same id (L4);
-      // the record covers it and the next resolve re-checks it.
+      // A sent pair that failed, timed out or was skipped for having no
+      // addressable name stays uncertain, never ownership (L2/VM). A skipped
+      // id is not retried to the same id (L4); the record covers it and the
+      // next resolve re-checks it.
       root.book = Model.bookAfterUnmute(root.book, live,
         Model.pairSubset(pairs, result.ok),
         Model.pairSubset(pairs, Model.unionIds(result.failed, result.skipped)))
     }
-    // A failed id the node view no longer carries has nothing for wpctl
-    // inspect to prove and no id a retry could use: the setup script recreates
-    // hm_mic_* under new ids. Its name is what survives, so it moves to
-    // pendingMutes and names itself in the log; the id retry and the enforce
-    // retry belong to the failures that still point at a node (L3). Sending it
-    // was still right: a lagging view is not proof the source went (M1).
+    // A skipped unmute had no usable name yet: the listing or node view had
+    // not caught up with the new mic, or a stale duplicate still made the name
+    // ambiguous. Never unmute by id or of an unnamed source; refresh the
+    // listing and retry the open by name in the same bounded window as a
+    // dropped open.
+    if (!muted && result.skipped.length > 0) {
+      root.deferOpenRetry(Model.pairSubset(pairs, result.skipped), wasHotplug)
+    }
+    // A failed id the node view no longer carries has no node to retry and no
+    // id a retry could use: the setup script recreates hm_mic_* under new ids.
+    // Its name is what survives, so it moves to pendingMutes and names itself
+    // in the log; the id retry and the enforce retry belong to the failures
+    // that still point at a node (L3). Sending it was still right: a lagging
+    // view is not proof the source went (M1).
     var staleIds = []
     if (muted && failed.length > 0) {
       var stale = Model.staleIdPairs(Model.pairSubset(pairs, failed), live)
@@ -1827,7 +1855,7 @@ Item {
       root.finishAction()
       return
     }
-    root.lastError = "wpctl could not change the microphone"
+    root.lastError = "could not change the microphone"
     var detail = String(root.setterError || root.setterOutput || "").replace(/\s+/g, " ").trim()
     // The id alone never says which device a VM pass lost: name every failed
     // id from the pairs this run was built for.
@@ -1907,7 +1935,7 @@ Item {
     onTriggered: {
       if (root.tearingDown || root.setterHandled) return
       setterProcess.running = false
-      root.setterError = "wpctl timed out"
+      root.setterError = "microphone command timed out"
       root.setterExited = true
       root.setterExitCode = -1
       root.setterStreamDone = true
@@ -1939,13 +1967,14 @@ Item {
     }
   }
 
-  // An unmute that resolveTargets could not place is retried after a fresh
-  // listing. The listing is asynchronous, so the timer enqueues an ordinary
-  // ids action and every guard (intent, unmuteAllowed, resolveTargets) runs
-  // again when it dispatches. The open is re-derived from the fresh view, not
-  // replayed: a pair frozen as { id, "" } could never acquire the name the
-  // listing now has, and a pair that was the default could open an input the
-  // user no longer targets (L1).
+  // An unmute that resolveTargets could not place, or that the script skipped
+  // for having no usable name yet, is retried after a fresh listing. The
+  // listing is asynchronous, so the timer enqueues an ordinary ids action and
+  // every guard (intent, unmuteAllowed, resolveTargets) runs again when it
+  // dispatches. The open is re-derived from the fresh view, not replayed: a
+  // pair frozen as { id, "" } could never acquire the name the listing now
+  // has, and a pair that was the default could open an input the user no
+  // longer targets (L1).
   Timer {
     id: openRetryTimer
     interval: 400
@@ -2066,7 +2095,7 @@ Item {
     // A failed or empty listing must not erase confirmed states; the widget
     // treats a missing state as live, and older nulls stay unknown.
     if (root.pactlExitCode === 0 && parsed.length > 0) {
-      var states = ({})
+      var states = Object.create(null)
       for (var i = 0; i < parsed.length; i++) {
         var source = parsed[i]
         if (!source || source.monitor || !source.name) continue
@@ -2328,9 +2357,9 @@ Item {
       // A pending release delay belongs to the press that was already over.
       releaseTimer.stop()
       enforceRetryTimer.stop()
-      root.remuteCounts = ({})
-      root.remuteWarned = ({})
-      root.remuteHolds = ({})
+      root.remuteCounts = Object.create(null)
+      root.remuteWarned = Object.create(null)
+      root.remuteHolds = Object.create(null)
       root.releaseSound = ""
       root.requestReleaseMute()
       return "ok"
@@ -2346,9 +2375,9 @@ Item {
     idleCheckTimer.stop()
     root.nodeRefreshQueued = false
     root.enforceAttempt = 0
-    root.remuteCounts = ({})
-    root.remuteWarned = ({})
-    root.remuteHolds = ({})
+    root.remuteCounts = Object.create(null)
+    root.remuteWarned = Object.create(null)
+    root.remuteHolds = Object.create(null)
     root.releaseSound = ""
     root.held = true
     root.requestOpen()
@@ -2367,9 +2396,9 @@ Item {
     idleCheckTimer.stop()
     root.nodeRefreshQueued = false
     root.enforceAttempt = 0
-    root.remuteCounts = ({})
-    root.remuteWarned = ({})
-    root.remuteHolds = ({})
+    root.remuteCounts = Object.create(null)
+    root.remuteWarned = Object.create(null)
+    root.remuteHolds = Object.create(null)
     root.releasePending = false
     root.bumpIntent()
     var on = Model.toggleNext(root.toggleOn)
@@ -2431,8 +2460,8 @@ Item {
   Component.onDestruction: {
     root.tearingDown = true
     // Capture the opens that are still in flight before the timers and the
-    // setter stop: their wpctl may still land, so the teardown mute must cover
-    // them (M4/D3).
+    // setter stop: their command may still land, so the teardown mute must
+    // cover them (M4/D3).
     var teardownOpens = root.openInFlight()
     root.toggleOn = false
     root.releasePending = false
@@ -2450,7 +2479,7 @@ Item {
     bindPauseTimer.stop()
     bindEvalTimeout.stop()
     bindBindsTimeout.stop()
-    // A child wpctl must not outlive the plugin and reopen a mic later (M4).
+    // A child command must not outlive the plugin and reopen a mic later (M4).
     setterProcess.running = false
     pactlProcess.running = false
     legacyBindsProcess.running = false
@@ -2469,10 +2498,11 @@ Item {
     if (unbindScript !== "") Quickshell.execDetached(["hyprctl", "eval", unbindScript])
     // Teardown only touches the mic if the service was managing it, and uses
     // the same close plan as Toggle off and a release (N-M4). A queued open
-    // was never resolved, so resolve the plan first; the script then re-checks
-    // each name inside the shell, on both runs (L3/L4). managed keeps the mute
-    // when widgetGone already cleared settingsReady and the close setter was
-    // killed before its wpctl ran (H1).
+    // was never resolved, so resolve the plan first; the script then mutes
+    // each source by name through pactl, with the wpctl id fallback, on both
+    // runs (L3/L4). managed keeps the mute when widgetGone already cleared
+    // settingsReady and the close setter was killed before its command ran
+    // (H1).
     if (root.settingsReady || root.managed) {
       var teardownPairs = Model.resolveTargets(
         Model.unionPairs(root.closePlan(), teardownOpens),

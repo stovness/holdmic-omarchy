@@ -1,6 +1,10 @@
 // Pure helpers behind HoldMic's Service and BarWidget: settings, the Hyprland
 // Lua the service registers its binds with, the pactl listing it reads mute
-// state from, and the wpctl command that changes it.
+// state from, and the command that changes it. Unmutes are always addressed by
+// source name through pactl; mutes use pactl by name and fall back to wpctl by
+// id only when that is impossible, because muting is the safe direction. A
+// wpctl fallback is verified after the mute by id/name/mute state before it
+// counts as confirmed; ambiguous names are recomputed at every dispatch.
 //
 // Everything here is plain ES5 so the same file runs in QML and in Node, which
 // is what tests/mute-model.sh exercises.
@@ -390,7 +394,7 @@ function toggleOpenNeeded(mode, toggleOn) {
 // One list of real audio inputs and one book of what a toggle session knows
 // and has opened. The service makes no bookkeeping decisions of its own: the
 // same functions decide the hotplug filter, the default-change actions, what
-// a close mutes, and which ids a wpctl result keeps or drops. tests/mute-
+// a close mutes, and which ids a script result keeps or drops. tests/mute-
 // model.sh drives these through a fake device table.
 
 // A real audio input. Membership comes from the pactl listing, which sees
@@ -404,7 +408,7 @@ function audioInputs(sources, nodes, defaultNode, defaultMuted) {
   var out = []
   var seenIds = []
   var nodeList = Array.isArray(nodes) ? nodes : []
-  var byName = {}
+  var byName = Object.create(null)
   var defId = defaultNode ? Number(defaultNode.id) : 0
   for (var i = 0; i < nodeList.length; i++) {
     var node = nodeList[i]
@@ -512,7 +516,9 @@ function targetPair(value) {
     var id = Number(value.id)
     if (!isFinite(id) || id <= 0 || Math.floor(id) !== id) return null
     var text = value.name
-    return { id: id, name: text === undefined || text === null ? "" : String(text) }
+    var pair = { id: id, name: text === undefined || text === null ? "" : String(text) }
+    if (value.ambiguous === true) pair.ambiguous = true
+    return pair
   }
   var num = Number(value)
   if (!isFinite(num) || num <= 0 || Math.floor(num) !== num) return null
@@ -527,8 +533,13 @@ function asPairs(value) {
     var pair = targetPair(list[i])
     if (!pair) continue
     var dup = false
-    for (var j = 0; j < out.length; j++)
-      if (out[j].id === pair.id && out[j].name === pair.name) { dup = true; break }
+    for (var j = 0; j < out.length; j++) {
+      if (out[j].id === pair.id && out[j].name === pair.name) {
+        if (pair.ambiguous === true) out[j].ambiguous = true
+        dup = true
+        break
+      }
+    }
     if (!dup) out.push(pair)
   }
   return out
@@ -557,7 +568,7 @@ function pairIds(pairs) {
   return out
 }
 
-// Pairs in order, first pair for an id wins: one wpctl change per id.
+// Pairs in order, first pair for an id wins: one script change per id.
 function uniquePairs(pairs) {
   var list = asPairs(pairs)
   var out = []
@@ -575,8 +586,13 @@ function unionPairs(first, second) {
   var more = asPairs(second)
   for (var i = 0; i < more.length; i++) {
     var dup = false
-    for (var j = 0; j < out.length; j++)
-      if (out[j].id === more[i].id && out[j].name === more[i].name) { dup = true; break }
+    for (var j = 0; j < out.length; j++) {
+      if (out[j].id === more[i].id && out[j].name === more[i].name) {
+        if (more[i].ambiguous === true) out[j].ambiguous = true
+        dup = true
+        break
+      }
+    }
     if (!dup) out.push(more[i])
   }
   return out
@@ -614,72 +630,119 @@ function idForName(sources, name) {
   return 0
 }
 
-// The last word before wpctl: a target is acted on only while its id still
+// The last word before dispatch: a target is acted on only while its id still
 // names the source the change was decided for. An unmute whose id has gone or
 // now names a different source is dropped, so a reused id can never open a
-// stranger. A mute still has to reach the mic it meant, so it follows the name
-// to that source's new id; when the source is gone too, the mute is dropped
-// rather than sent to whatever holds the old id. A pair with no name has only
-// its id: an unmute is dropped, and a mute keeps the id only while the current
-// entry has no name either (L5). A named mute whose id the view does not carry
-// at all, or carries without a name yet, is kept, because neither is proof the
-// node went or changed hands, and the shell re-checks the name before every
-// set-mute (D3/D4). An id the view does not carry is still sent when named: a
-// lagging node view is not proof the source went (M1), and how to retry the
-// failure is decided after the result instead (staleIdPairs).
+// stranger; the unmute command itself then resolves the name again at call
+// time when one is sent. A mute still has to reach the mic it meant, so it
+// follows the name to that source's new id; when the source is gone too, the
+// mute is dropped rather than sent to whatever holds the old id. A pair with
+// no name has only its id: an unmute is dropped, and a mute keeps the id only
+// while the current entry has no name either (L5). A named mute whose id the
+// view does not carry at all, or carries without a name yet, is kept, because
+// neither is proof the node went or changed hands: the script mutes by name
+// through pactl first and falls back to the id only when pactl cannot (D3/D4).
+// An id the view does not carry is still sent when named: a lagging node view
+// is not proof the source went (M1), and how to retry the failure is decided
+// after the result instead (staleIdPairs).
 function resolveTargets(pairs, sources, muted) {
   var list = asPairs(pairs)
-  var send = []
+  var entries = Array.isArray(sources) ? sources : []
+  var liveCounts = Object.create(null)
+  for (var e = 0; e < entries.length; e++) {
+    if (!entries[e]) continue
+    var entryNameText = String(entries[e].name || "")
+    if (entryNameText !== "")
+      liveCounts[entryNameText] = (liveCounts[entryNameText] || 0) + 1
+  }
+  var inputCounts = Object.create(null)
+  for (var b = 0; b < list.length; b++) {
+    if (list[b].name !== "")
+      inputCounts[list[b].name] = (inputCounts[list[b].name] || 0) + 1
+  }
+  // Resolve identity and drop stale pairs first. Batch ambiguity is counted
+  // only over the pairs that actually survive this pass, so a dropped stale
+  // duplicate cannot force the surviving target through skip or fallback.
+  var candidates = []
   var drop = []
+  function liveAmbiguous(name) {
+    return name !== "" && (liveCounts[name] || 0) > 1
+  }
+  function inputAmbiguous(name) {
+    return name !== "" && (inputCounts[name] || 0) > 1
+  }
+  function candidate(id, name) {
+    candidates.push({ id: id, name: name })
+  }
   for (var i = 0; i < list.length; i++) {
     var pair = list[i]
-    var entry = liveEntry(sources, pair.id)
+    var entry = liveEntry(entries, pair.id)
     var entryName = entry ? String(entry.name || "") : ""
     if (entry && pair.name !== "" && entryName === pair.name) {
-      send.push({ id: pair.id, name: pair.name })
+      candidate(pair.id, pair.name)
       continue
     }
     if (entry && pair.name === "" && entryName === "") {
-      send.push({ id: pair.id, name: "" })
+      candidate(pair.id, "")
       continue
     }
     if (muted !== true) {
-      drop.push(pair)
+      drop.push({ id: pair.id, name: pair.name })
       continue
     }
-    // Only a named mute can follow its name to a new id. An unnamed mute has
-    // nothing to follow, so it is dropped rather than sent to a reused id.
-    var target = pair.name === "" ? 0 : idForName(sources, pair.name)
+    // Only a named mute whose name is unique in the live view and in the
+    // input batch can follow it to a new id. An unnamed, live-ambiguous or
+    // batch-shared name has no stable target: a pair whose own id is missing
+    // from the view keeps its own id so both same-named ids survive to the
+    // id path and verification instead of collapsing onto one visible id.
+    var target = (pair.name === "" || liveAmbiguous(pair.name)
+      || inputAmbiguous(pair.name)) ? 0 : idForName(entries, pair.name)
     if (target > 0) {
-      send.push({ id: target, name: pair.name })
+      candidate(target, pair.name)
       continue
     }
     // Neither a missing id nor an entry without a name says the id changed
     // hands: the node list is often partial or half populated right after a
     // PipeWire or WirePlumber restart, and that is exactly when a close or an
     // idle mute must still run. A named pair is sent as recorded and the
-    // shell proves the name just before set-mute; a vanished or renamed id
-    // fails or skips there and is handled by the normal retry (M1/D4). An id
-    // the view carries under a different name belongs to another node now:
-    // never mute that one from a stale pair.
+    // script mutes it by name through pactl, falling back to its id only when
+    // pactl cannot; a vanished or renamed source fails there and is handled
+    // by the normal retry (M1/D4). An id the view carries under a different
+    // name belongs to another node now: never mute that one from a stale pair.
     if ((entry === null || entryName === "") && pair.name !== "") {
-      send.push({ id: pair.id, name: pair.name })
+      candidate(pair.id, pair.name)
       continue
     }
-    drop.push(pair)
+    drop.push({ id: pair.id, name: pair.name })
   }
-  // One wpctl set per id: the first target that reaches an id owns it.
-  var out = []
+  // One change per id: the first target that reaches an id owns it.
+  var resolved = []
   var taken = []
-  for (var n = 0; n < send.length; n++) {
-    if (taken.indexOf(send[n].id) !== -1) continue
-    taken.push(send[n].id)
-    out.push(send[n])
+  for (var n = 0; n < candidates.length; n++) {
+    if (taken.indexOf(candidates[n].id) !== -1) continue
+    taken.push(candidates[n].id)
+    resolved.push(candidates[n])
   }
-  return { send: out, drop: drop }
+  // Count duplicate names among the pairs that will actually be sent, after
+  // stale pairs were dropped and duplicate ids were collapsed.
+  var sentCounts = Object.create(null)
+  for (var c = 0; c < resolved.length; c++) {
+    if (resolved[c].name !== "")
+      sentCounts[resolved[c].name] = (sentCounts[resolved[c].name] || 0) + 1
+  }
+  var send = []
+  for (var r = 0; r < resolved.length; r++) {
+    var name = resolved[r].name
+    var ambiguous = liveAmbiguous(name)
+      || (name !== "" && (sentCounts[name] || 0) > 1)
+    var outPair = { id: resolved[r].id, name: name }
+    if (ambiguous) outPair.ambiguous = true
+    send.push(outPair)
+  }
+  return { send: send, drop: drop }
 }
 
-// The result-time node view check, after wpctl has answered: a failed pair
+// The result-time node view check, after the script has answered: a failed pair
 // whose id is not a live node has nothing for the next pass to retry, because
 // the setup script recreates the sources under new ids. The caller keeps such
 // a pair pending by name and arms neither the id retry nor the enforce retry,
@@ -907,6 +970,17 @@ function bookAddPending(book, pairs) {
     book.uncertainPairs, pending)
 }
 
+// Stored records never keep a dispatch-only flag: pairs are normalised back
+// to { id, name } before they enter the book, so ambiguity is recomputed from
+// the live view and the current batch at each dispatch.
+function plainPairs(list) {
+  var clean = asPairs(list)
+  var out = []
+  for (var i = 0; i < clean.length; i++)
+    out.push({ id: clean[i].id, name: clean[i].name })
+  return out
+}
+
 function bookWith(book, knownIds, knownNames, openedIds, openedNames, ready,
     parkedNames, lostOpenedPairs, uncertainPairs, pendingMutes) {
   return {
@@ -914,10 +988,10 @@ function bookWith(book, knownIds, knownNames, openedIds, openedNames, ready,
     knownNames: knownNames,
     openedIds: openedIds,
     openedNames: openedNames,
-    uncertainPairs: asPairs(uncertainPairs),
+    uncertainPairs: plainPairs(uncertainPairs),
     parkedNames: parkedNames,
-    lostOpenedPairs: asPairs(lostOpenedPairs),
-    pendingMutes: asPairs(pendingMutes),
+    lostOpenedPairs: plainPairs(lostOpenedPairs),
+    pendingMutes: plainPairs(pendingMutes),
     ready: ready
   }
 }
@@ -962,7 +1036,7 @@ function openRetryPairs(dropped, entries, names, target, defaultId, hotplug) {
   return namedPairs(keepIds(candidates, wanted), entries, names)
 }
 
-// Record an unmute that wpctl confirmed under this exact id and name. One that
+// Record an unmute the script confirmed under this exact id and name. One that
 // never reached the source is not recorded at all.
 function bookOpenPairs(book, pairs) {
   var list = asPairs(pairs)
@@ -1184,7 +1258,7 @@ function bookAfterDefault(book, entries, live, oldId, oldName, newId, mode, togg
     open = inputIds(fresh)
   }
   // A decided open or mute is carried with the name it was decided for; the
-  // record follows only once wpctl confirms (rule 3).
+  // record follows only once the script confirms (rule 3).
   var openPairs = namedPairs(open, entries, next.openedNames)
   var muteNames = copyNameMap(next.openedNames)
   if (String(oldName || "") !== "") muteNames[Number(oldId)] = String(oldName)
@@ -1251,9 +1325,12 @@ function muteConfirmed(wanted, ok, id, name) {
   return false
 }
 
-// A mute result, per id: a confirmed id leaves the record, a vanished one
-// leaves too, and a failed id that is still live stays so the next close tries
-// again. One failure does not throw away the rest. A confirmed forced mute
+// A mute result, per id: a confirmed ok (name path) or verified (post-wpctl
+// id/name/mute check) id leaves the record, a vanished one leaves too, and a
+// failed or unverified fallback id that is still live stays so the next close
+// tries again; an unverified fallback safety mute never clears the opened,
+// uncertain or pending record. One failure does not throw away the rest. A
+// confirmed forced mute
 // parks its name: HoldMic muted that former default, so the way back opens it
 // (L1). A failed mute whose node the view cannot show is kept as a pending
 // idle mute only for an action that says it owns that mute (pend): a close, a
@@ -1262,6 +1339,8 @@ function muteConfirmed(wanted, ok, id, name) {
 function bookAfterMute(book, live, targets, result, park, pend) {
   var wanted = asPairs(targets)
   var ok = result && Array.isArray(result.ok) ? result.ok : []
+  var verified = result && Array.isArray(result.verified) ? result.verified : []
+  var confirmed = unionIds(ok.concat(verified), [])
   // Same rule as bookPrune: an empty view cannot prove a node went, so a
   // failed entry stays in the record for the next close instead of being lost.
   var viewKnown = Array.isArray(live) && live.length > 0
@@ -1273,8 +1352,8 @@ function bookAfterMute(book, live, targets, result, park, pend) {
   for (var i = 0; i < book.openedIds.length; i++) {
     var id = book.openedIds[i]
     var name = book.openedNames[id]
-    var confirmed = muteConfirmed(wanted, ok, id, name)
-    if (confirmed) {
+    var isConfirmed = muteConfirmed(wanted, confirmed, id, name)
+    if (isConfirmed) {
       if (park === true && name !== "" && parked.indexOf(name) === -1)
         parked.push(name)
       continue
@@ -1295,7 +1374,7 @@ function bookAfterMute(book, live, targets, result, park, pend) {
   var pending = asPairs(book.uncertainPairs)
   for (var u = 0; u < pending.length; u++) {
     var pendingPair = pending[u]
-    if (muteConfirmed(wanted, ok, pendingPair.id, pendingPair.name)) continue
+    if (muteConfirmed(wanted, confirmed, pendingPair.id, pendingPair.name)) continue
     if (!entryLive(live, pendingPair.id, pendingPair.name) && viewKnown) {
       lost = lostAdd(lost, pendingPair.id, pendingPair.name)
       continue
@@ -1306,13 +1385,13 @@ function bookAfterMute(book, live, targets, result, park, pend) {
   // mute may have followed the name to a reconnected id, which is the same
   // mic and was closed by this gesture.
   for (var w = 0; w < wanted.length; w++)
-    if (ok.indexOf(wanted[w].id) !== -1 && wanted[w].name !== "")
+    if (confirmed.indexOf(wanted[w].id) !== -1 && wanted[w].name !== "")
       lost = lostWithout(lost, wanted[w].name)
   // A pending idle mute leaves when a mute of it confirms: that is the only
   // proof the pair is closed, so a press cannot clear it and a name missing
   // from a partial view cannot either (L1).
   for (var p = 0; p < wanted.length; p++)
-    if (ok.indexOf(wanted[p].id) !== -1 && wanted[p].name !== "")
+    if (confirmed.indexOf(wanted[p].id) !== -1 && wanted[p].name !== "")
       pendingMutes = lostWithout(pendingMutes, wanted[p].name)
   // A close or release mute that failed for a pair the view does not show is
   // kept as a pending idle mute: no live id retries it, and the next device
@@ -1323,7 +1402,7 @@ function bookAfterMute(book, live, targets, result, park, pend) {
   if (pend === true) {
     for (var f = 0; f < wanted.length; f++) {
       var failPair = wanted[f]
-      if (failPair.name === "" || ok.indexOf(failPair.id) !== -1) continue
+      if (failPair.name === "" || confirmed.indexOf(failPair.id) !== -1) continue
       if (entryLive(live, failPair.id, failPair.name)) continue
       pendingMutes = pendingAdd(pendingMutes, failPair.id, failPair.name)
     }
@@ -1331,7 +1410,7 @@ function bookAfterMute(book, live, targets, result, park, pend) {
   if (park === true) {
     for (var n = 0; n < wanted.length; n++) {
       var mutedId = wanted[n].id
-      if (ok.indexOf(mutedId) === -1) continue
+      if (confirmed.indexOf(mutedId) === -1) continue
       var parkedName = String(wanted[n].name || book.openedNames[mutedId] || "")
       if (parkedName === "") {
         var entry = liveEntry(live, mutedId)
@@ -1422,15 +1501,23 @@ function failedLiveIds(ids, result, entries) {
   return unionIds(out, [])
 }
 
-// The ids a close must try again. A failed set-mute and a skip both leave the
+// The ids a close must try again. A failed mute and a skip both leave the
 // input as it was, so the close is not done; the retry re-runs resolveTargets,
 // which follows the name to the source's new id or drops it (M1). A vanished
 // id is filtered out like any other non-live failure.
 function muteRetryIds(ids, result, entries) {
   var failed = result && Array.isArray(result.failed) ? result.failed : []
   var skipped = result && Array.isArray(result.skipped) ? result.skipped : []
-  return failedLiveIds(ids, { ok: [], failed: failed.concat(skipped), skipped: [] },
-    entries)
+  var fallback = result && Array.isArray(result.fallback) ? result.fallback : []
+  var live = failedLiveIds(ids, { ok: [], failed: failed.concat(skipped),
+    skipped: [] }, entries)
+  var wanted = unionIds(ids, [])
+  var out = unionIds(live, [])
+  for (var i = 0; i < fallback.length; i++) {
+    var id = Number(fallback[i])
+    if (wanted.indexOf(id) !== -1 && out.indexOf(id) === -1) out.push(id)
+  }
+  return out
 }
 
 function withoutIds(ids, remove) {
@@ -1901,76 +1988,195 @@ function peakLevel(peak) {
   return Math.max(0, Math.min(1, level))
 }
 
-// One shell command changes every id, so a PTT press or release costs a single
-// wpctl start per node and one for the shell itself. Each target reaches the
-// shell as a positional id/name pair, never interpolated into the script text,
-// so a node name cannot inject a command. Right before each set-mute the shell
-// proves the id still carries that node.name: an id that changed hands since
-// the last resolve prints "skip" instead of touching the replacement (L4).
-// The name is compared exactly against the node.name line, with the expected
-// name passed through the environment so awk cannot expand it.
-// One wpctl exit per source, reported by id: a shell that exits 0 is not proof
-// that every source changed, only the "ok <id>" line is. timeout kills a wpctl
-// stuck on a stalled PipeWire, so it cannot land later; the C locale keeps any
-// parsed text stable. A failed or empty inspect is a failure, never a skip: the
-// caller retries it, which re-resolves the name to the node's id now (M1).
+// A source name pactl can address unambiguously. PipeWire source names start
+// with a letter, underscore or dot; anything else has no reliable identity for
+// an unmute. pactl parses a leading integer with strtol base 0, so "42",
+// "+43", " 43", "43abc", "0x2b" and "043" all resolve as source indexes.
+// Names starting with @ are reserved tokens (@DEFAULT_SOURCE@ and friends), a
+// leading # is the other index form, and a leading dash looks like an option.
+// Those are refused rather than guessed, and the unmute is reported as skip.
+function isAddressableSourceName(name) {
+  var text = name === undefined || name === null ? "" : String(name)
+  if (!/^[A-Za-z_.]/.test(text)) return false
+  if (text.indexOf(String.fromCharCode(0)) !== -1) return false
+  return true
+}
+
+// One shell command changes every target, so a PTT press or release costs a
+// single shell start. Each target reaches the shell as a positional id/name
+// pair, never interpolated into the script text, so a node name cannot inject
+// a command. Names are validated inside the shell with the same rules as
+// isAddressableSourceName.
+//
+// The direction decides the command, and the asymmetry is deliberate:
+// - An unmute is only ever sent by source name through pipewire-pulse:
+//   `pactl set-source-mute <name> 0` resolves the name inside the server in
+//   the same call that changes it. There is no inspect step and no numeric id
+//   in the unmute path. A source with no usable name (empty, a name pactl
+//   would read as an index, a reserved @TOKEN@, or any name not starting with
+//   a letter, underscore or dot) has no identity: it prints "skip <id>" and
+//   runs no command at all. A failed pactl call prints
+//   "fail <id>"; unmute never falls back to wpctl. If PipeWire reassigns the
+//   id, the name still addresses the source it was decided for, and a
+//   replacement holding the old id is never touched.
+// - A mute is fail-safe. It goes by name through pactl first, but when the
+//   name is unusable, ambiguous (two live sources share it), pactl is
+//   missing, or pactl fails, it falls back to `wpctl set-mute <id> 1`.
+//   Muting is the safe direction and a microphone must not stay live because
+//   pactl is broken. After a fallback mute the script verifies in the same
+//   call, after the mute, that the id still carries the expected name and is
+//   muted (wpctl inspect and get-volume). A verified fallback prints
+//   "verified <id>"; it confirms the mute without name-only proof. A
+//   fallback that cannot be verified (reused or vanished id, unnamed pair)
+//   prints "fallback <id>": the safety mute happened, but the named source
+//   was not proven muted. An ambiguous pair reaches the shell with its real
+//   name and an id mode from muteArgv, so an unmute skips it and a mute takes
+//   the id fallback and post-mute verification on its own id.
+//
+// Each target prints one result line keyed by id: "ok <id>", "skip <id>",
+// "fail <id>", "fallback <id>" or "verified <id>". A shell that exits 0 is
+// not proof that every source changed; only "ok <id>" (name-confirmed) and
+// "verified <id>" (id/name/mute-confirmed after wpctl) are confirmed. timeout
+// kills a command stuck on a stalled PipeWire so it cannot land later;
+// muteCommand wraps the whole script in its own timeout, and the C locale
+// keeps any output stable. A mute never skips: it reaches the source by name
+// (ok), verifies an id fallback (verified), falls back unconfirmed, or fails
+// for a retry (fail).
 function muteScript(pairs, muted) {
   var clean = uniquePairs(pairs)
   if (clean.length === 0) return ""
-  return "export LC_ALL=C\n"
+  var unmute = muted !== true
+  var script = "export LC_ALL=C\n"
     + "status=0\n"
     + "while [ $# -gt 0 ]; do\n"
     + "  id=$1\n"
     + "  name=$2\n"
-    + "  shift 2\n"
-    + "  inspected=$(timeout -s KILL 1 wpctl inspect \"$id\" 2>/dev/null)"
-    + " || { echo \"fail $id\"; status=1; continue; }\n"
-    + "  [ -n \"$inspected\" ] || { echo \"fail $id\"; status=1; continue; }\n"
-    + "  identity=$(printf '%s\\n' \"$inspected\" | HOLD_NAME=\"$name\" awk '"
-    + "$0 ~ /^[ \\t*]*node[.]name = \"/ { line = $0;"
-    + " sub(/^[ \\t*]*node[.]name = \"/, \"\", line);"
-    + " sub(/\"[ ]*$/, \"\", line);"
-    + " print (line == ENVIRON[\"HOLD_NAME\"] ? \"same\" : \"other\");"
-    + " seen = 1; exit }"
-    + " END { if (!seen) print \"none\" }')\n"
-    + "  if [ -z \"$name\" ]; then\n"
-    + "    [ \"$identity\" = none ] || { echo \"skip $id\"; continue; }\n"
-    + "  elif [ \"$identity\" = other ]; then\n"
-    + "    echo \"skip $id\"\n"
-    + "    continue\n"
-    + "  elif [ \"$identity\" != same ]; then\n"
-    + "    echo \"fail $id\"\n"
-    + "    status=1\n"
-    + "    continue\n"
-    + "  fi\n"
-    + "  if timeout -s KILL 2 wpctl set-mute \"$id\" " + (muted ? "1" : "0") + "; then\n"
-    + "    echo \"ok $id\"\n"
-    + "  else\n"
-    + "    echo \"fail $id\"\n"
-    + "    status=1\n"
-    + "  fi\n"
-    + "done\n"
-    + "exit $status"
+    + "  mode=$3\n"
+    + "  shift 3\n"
+  if (unmute) {
+    script += "  case \"$name\" in\n"
+      + "    [A-Za-z_.]*)\n"
+      + "      ;;\n"
+      + "    *)\n"
+      + "      echo \"skip $id\"\n"
+      + "      continue\n"
+      + "      ;;\n"
+      + "  esac\n"
+      + "  if [ \"$mode\" != name ]; then\n"
+      + "    echo \"skip $id\"\n"
+      + "    continue\n"
+      + "  fi\n"
+      + "  if timeout -s KILL 2 pactl set-source-mute \"$name\" 0; then\n"
+      + "    echo \"ok $id\"\n"
+      + "  else\n"
+      + "    echo \"fail $id\"\n"
+      + "    status=1\n"
+      + "  fi\n"
+  } else {
+    script += "  addressable=0\n"
+      + "  case \"$name\" in\n"
+      + "    [A-Za-z_.]*) addressable=1 ;;\n"
+      + "  esac\n"
+      + "  if [ \"$mode\" = name ] && [ \"$addressable\" = 1 ]"
+      + " && timeout -s KILL 2 pactl set-source-mute \"$name\" 1; then\n"
+      + "    echo \"ok $id\"\n"
+      + "    continue\n"
+      + "  fi\n"
+      + "  if timeout -s KILL 2 wpctl set-mute \"$id\" 1; then\n"
+      + "    verified=0\n"
+      + "    if [ -n \"$name\" ]; then\n"
+      + "      inspected=$(timeout -s KILL 1 wpctl inspect \"$id\" 2>/dev/null)\n"
+      + "      identity=none\n"
+      + "      if [ -n \"$inspected\" ]; then\n"
+      + "        identity=$(printf '%s\\n' \"$inspected\" | HOLD_NAME=\"$name\" awk '"
+      + "$0 ~ /^[ \\t*]*node[.]name = \"/ { line = $0;"
+      + " sub(/^[ \\t*]*node[.]name = \"/, \"\", line);"
+      + " sub(/\"[ ]*$/, \"\", line);"
+      + " print (line == ENVIRON[\"HOLD_NAME\"] ? \"same\" : \"other\");"
+      + " seen = 1; exit }"
+      + " END { if (!seen) print \"none\" }')\n"
+      + "      fi\n"
+      + "      volume=$(timeout -s KILL 1 wpctl get-volume \"$id\" 2>/dev/null)\n"
+      + "      muted_state=0\n"
+      + "      case \"$volume\" in\n"
+      + "        *\"[MUTED]\"*) muted_state=1 ;;\n"
+      + "      esac\n"
+      + "      if [ \"$identity\" = same ] && [ \"$muted_state\" = 1 ]; then\n"
+      + "        verified=1\n"
+      + "      fi\n"
+      + "    fi\n"
+      + "    if [ \"$verified\" = 1 ]; then\n"
+      + "      echo \"verified $id\"\n"
+      + "    else\n"
+      + "      echo \"fallback $id\"\n"
+      + "    fi\n"
+      + "  else\n"
+      + "    echo \"fail $id\"\n"
+      + "    status=1\n"
+      + "  fi\n"
+  }
+  return script + "done\nexit $status"
 }
 
 // The positional arguments for a muteScript run: an argv[0] placeholder, then
-// id/name pairs in the same order the script will read them. Names are
-// arguments, never script text.
+// id/name/mode triples in the same order the script will read them. Names are
+// arguments, never script text. Mode "name" uses the pactl name path; mode
+// "id" skips the name path (ambiguous or non-addressable names), keeps the
+// real name for the post-mute wpctl verification, and takes the id fallback.
 function muteArgv(pairs) {
-  var clean = uniquePairs(pairs)
+  var raw = Array.isArray(pairs) ? pairs : []
+  var clean = []
+  var seenIds = []
+  for (var r = 0; r < raw.length; r++) {
+    var value = raw[r]
+    var pair = targetPair(value)
+    if (!pair) continue
+    if (seenIds.indexOf(pair.id) !== -1) continue
+    seenIds.push(pair.id)
+    clean.push({
+      id: pair.id,
+      name: pair.name,
+      ambiguous: value && typeof value === "object" && value.ambiguous === true
+    })
+  }
+  var counts = Object.create(null)
+  for (var c = 0; c < clean.length; c++) {
+    if (clean[c].name !== "")
+      counts[clean[c].name] = (counts[clean[c].name] || 0) + 1
+  }
   var out = ["holdmic"]
   for (var i = 0; i < clean.length; i++) {
+    var name = clean[i].name
+    var ambiguous = clean[i].ambiguous === true
+      || (name !== "" && counts[name] > 1)
+    var mode = (ambiguous || !isAddressableSourceName(name)) ? "id" : "name"
     out.push(String(clean[i].id))
-    out.push(clean[i].name)
+    out.push(name)
+    out.push(mode)
   }
   return out
 }
 
-// The argv for a muteScript run: a whole-script timeout, `sh -c`, an optional
-// leading sleep for the teardown rerun, then the positional id/name args.
+// Worst-case budget per target in the script: 2 s pactl name attempt, then
+// 2 s wpctl set-mute, 1 s inspect and 1 s get-volume verification. The outer
+// timeout adds a 2 s margin and any leading sleep, so a slow or stalled
+// command can finish or be killed per call before the whole script is killed.
+function muteTimeoutSeconds(pairs, delayMs) {
+  var count = uniquePairs(pairs).length
+  var delay = Number(delayMs)
+  var delaySeconds = isFinite(delay) && delay > 0 ? delay / 1000 : 0
+  return Math.ceil(2 + 6 * count + delaySeconds)
+}
+
+// The argv for a muteScript run: a whole-script timeout derived from the
+// target count and per-target budgets (never shorter than timeoutSeconds),
+// `sh -c`, an optional leading sleep for the teardown rerun, then the
+// positional id/name/mode args.
 function muteCommand(script, pairs, timeoutSeconds, delayMs) {
   var limit = Number(timeoutSeconds)
   if (!isFinite(limit) || limit <= 0) limit = 3
+  var derived = muteTimeoutSeconds(pairs, delayMs)
+  if (derived > limit) limit = derived
   var delay = Number(delayMs)
   var prefix = isFinite(delay) && delay > 0 ? "sleep " + (delay / 1000) + "; " : ""
   var command = ["timeout", "-s", "KILL", String(Math.floor(limit)), "sh", "-c",
@@ -2063,17 +2269,22 @@ function bindPresentJson(text, chord, description, ipc) {
   return false
 }
 
-// Which requested ids wpctl confirmed. An id with no "ok <id>" line failed,
-// whatever the shell's overall exit code was.
-// A skip line means the shell inspected the id and found it carrying a
-// different node.name, so no set-mute ran. An unmute is not retried to that id
-// (the caller keeps it as an uncertain open); a mute is retried so
-// resolveTargets can follow the name to the source's id now (M1). A failed or
-// empty inspect is reported as a failure, never as a skip.
+// Which requested ids the shell confirmed. An id with no "ok <id>" line
+// failed, whatever the shell's overall exit code was.
+// A skip line means an unmute had no usable source name (invalid or shared by
+// two live sources), so no command ran at all. An unmute is not retried to
+// that id (the caller keeps it as an uncertain open); a mute never skips.
+// A fallback line means a wpctl safety mute succeeded by id, but the named
+// source was not confirmed muted. A verified line means the wpctl fallback
+// was followed by an inspect/get-volume check that proved the id still carries
+// the expected name and is muted. ok, verified, skip, fallback and true fail
+// are distinct keys.
 function parseMuteResults(text, ids) {
   var wanted = Array.isArray(ids) ? ids : []
   var ok = []
   var skipped = []
+  var fallback = []
+  var verified = []
   var lines = String(text || "").split(/\r?\n/)
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i]
@@ -2084,36 +2295,62 @@ function parseMuteResults(text, ids) {
       continue
     }
     var skip = /^skip\s+([0-9]+)\s*$/.exec(line)
-    if (!skip) continue
-    var skipId = parseInt(skip[1], 10)
-    if (wanted.indexOf(skipId) !== -1 && skipped.indexOf(skipId) === -1)
-      skipped.push(skipId)
+    if (skip) {
+      var skipId = parseInt(skip[1], 10)
+      if (wanted.indexOf(skipId) !== -1 && skipped.indexOf(skipId) === -1)
+        skipped.push(skipId)
+      continue
+    }
+    var fb = /^fallback\s+([0-9]+)\s*$/.exec(line)
+    if (fb) {
+      var fallbackId = parseInt(fb[1], 10)
+      if (wanted.indexOf(fallbackId) !== -1 && fallback.indexOf(fallbackId) === -1)
+        fallback.push(fallbackId)
+      continue
+    }
+    var ver = /^verified\s+([0-9]+)\s*$/.exec(line)
+    if (!ver) continue
+    var verifiedId = parseInt(ver[1], 10)
+    if (wanted.indexOf(verifiedId) !== -1 && verified.indexOf(verifiedId) === -1)
+      verified.push(verifiedId)
   }
   var failed = []
   for (var j = 0; j < wanted.length; j++)
-    if (ok.indexOf(wanted[j]) === -1 && skipped.indexOf(wanted[j]) === -1)
+    if (ok.indexOf(wanted[j]) === -1 && skipped.indexOf(wanted[j]) === -1
+      && fallback.indexOf(wanted[j]) === -1
+      && verified.indexOf(wanted[j]) === -1)
       failed.push(wanted[j])
-  return { ok: ok, failed: failed, skipped: skipped }
+  return { ok: ok, failed: failed, skipped: skipped, fallback: fallback,
+    verified: verified }
 }
 
-// Published state after a command: a confirmed ok id takes the intended
-// value, a failed id becomes null (unknown, which the widget counts as live).
-// Only ids in `names` are published; typed nodes are left to their live
+// Published state after a command: a confirmed ok or verified id takes the
+// intended value, a failed or unverified fallback id becomes null (unknown,
+// which the widget counts as live). An unverified fallback mute did not prove
+// the named source changed, so it must never publish the name as muted. Only
+// ids in `names` are published; typed nodes are left to their live
 // audio.muted property.
 function applyMuteResults(states, names, ids, muted, result) {
-  var next = ({})
+  var next = Object.create(null)
   var changed = false
-  for (var key in states) next[key] = states[key]
+  if (states && typeof states === "object")
+    for (var key in states) next[key] = states[key]
   var ok = result && Array.isArray(result.ok) ? result.ok : []
+  var verified = result && Array.isArray(result.verified) ? result.verified : []
+  var confirmed = unionIds(ok.concat(verified), [])
   var list = Array.isArray(ids) ? ids : []
+  var byName = Object.create(null)
   for (var i = 0; i < list.length; i++) {
     var id = list[i]
     var name = names ? names[id] : null
     if (!name) continue
-    if (ok.indexOf(id) !== -1) next[name] = muted === true
-    else next[name] = null
+    var text = String(name)
+    if (!Object.prototype.hasOwnProperty.call(byName, text)) byName[text] = true
+    if (confirmed.indexOf(id) === -1) byName[text] = false
     changed = true
   }
+  for (var sourceName in byName)
+    next[sourceName] = byName[sourceName] === true ? muted === true : null
   return changed ? next : states
 }
 
@@ -2297,9 +2534,11 @@ if (typeof module !== "undefined") {
     captureChord: captureChord,
     normalizeChord: normalizeChord,
     bindConflict: bindConflict,
+    isAddressableSourceName: isAddressableSourceName,
     muteScript: muteScript,
     muteArgv: muteArgv,
     muteCommand: muteCommand,
+    muteTimeoutSeconds: muteTimeoutSeconds,
     parseMuteResults: parseMuteResults,
     applyMuteResults: applyMuteResults,
     bindScript: bindScript,
