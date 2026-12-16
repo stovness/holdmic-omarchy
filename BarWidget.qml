@@ -82,10 +82,13 @@ BarWidget {
   readonly property bool defaultKnown: root.source
     ? (root.viaWpctl ? UntypedInput.known : !!root.source.audio)
     : false
-  // name -> muted for sources Quickshell cannot type, from the service's last
-  // pactl listing.
+  // source id -> muted for sources Quickshell cannot type, from the service's
+  // last pactl listing. Per source identity, so two same-name sources keep
+  // their own state.
   readonly property var sourceStates: root.service && root.service.sourceStates
     ? root.service.sourceStates : ({})
+  readonly property var sourceStateNames: root.service && root.service.sourceStateNames
+    ? root.service.sourceStateNames : ({})
 
   // Every target input with its state. A typed node carries it; the default
   // uses UntypedInput; another untyped source uses the service's listing. An
@@ -94,9 +97,11 @@ BarWidget {
   readonly property var inputRows: {
     var nodes = Pipewire.nodes ? Pipewire.nodes.values : []
     var states = root.sourceStates || ({})
+    var stateNames = root.sourceStateNames || ({})
     var defaultName = root.source ? String(root.source.name || "") : ""
+    var defaultId = root.source ? Number(root.source.id) : 0
     var rows = []
-    var seen = []
+    var seenIds = []
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i]
       if (!node || node.isStream || node.isSink) continue
@@ -104,25 +109,31 @@ BarWidget {
       if (name === "" || Model.isMonitorSourceName(name)) continue
       var muted = false
       var known = false
+      var key = String(node.id)
       if (node.audio) {
         muted = node.audio.muted === true
         known = true
-      } else if (root.source && name === defaultName) {
+      } else if (defaultId > 0 && Number(node.id) === defaultId && defaultName === name) {
         muted = root.defaultKnown ? root.defaultMuted : false
         known = true
       } else if (Model.isUntypedSourceNode(node)
-          || Object.prototype.hasOwnProperty.call(states, name)) {
-        // A source Quickshell cannot type, or one pactl already named. A
-        // missing or null state is unconfirmed: count it as live.
-        muted = Object.prototype.hasOwnProperty.call(states, name)
-          ? states[name] === true : false
+          || (Object.prototype.hasOwnProperty.call(states, key)
+            && Model.isListedInputNode(node))) {
+        // A source Quickshell cannot type, or an audio input or untyped node
+        // pactl already named. A missing or null state is unconfirmed: count
+        // it as live. A typed node from another media class (Video, MIDI, a
+        // driver) is never admitted by a stale state key. A state recorded
+        // for another name (reused id) is stale and counts live.
+        muted = Object.prototype.hasOwnProperty.call(states, key)
+          && String(stateNames[key] || "") === name
+          ? states[key] === true : false
         known = true
       }
       if (!known) continue
-      seen.push(name)
+      seenIds.push(Number(node.id))
       rows.push({ id: node.id, name: name, muted: muted, monitor: false })
     }
-    if (root.source && root.source.id > 0 && seen.indexOf(defaultName) === -1)
+    if (root.source && root.source.id > 0 && seenIds.indexOf(defaultId) === -1)
       rows.push({
         id: root.source.id,
         name: defaultName,

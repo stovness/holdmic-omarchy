@@ -163,12 +163,12 @@ Item {
     return out
   }
 
-  function nodeFor(name) {
-    var wanted = String(name || "")
-    if (wanted === "") return null
+  function nodeForId(id) {
+    var wanted = Number(id)
+    if (!(wanted > 0)) return null
     for (var i = 0; i < root.deviceNodes.length; i++) {
       var node = root.deviceNodes[i]
-      if (node && String(node.name || "") === wanted) return node
+      if (node && Number(node.id) === wanted) return node
     }
     return null
   }
@@ -187,8 +187,10 @@ Item {
   readonly property var inputRows: {
     var rows = []
     var states = root.sourceStates || ({})
+    var stateNames = root.sourceStateNames || ({})
     var defName = root.defaultSource ? String(root.defaultSource.name || "") : ""
-    var seen = []
+    var defId = root.defaultSource ? Number(root.defaultSource.id) : 0
+    var seenIds = []
     for (var i = 0; i < root.deviceNodes.length; i++) {
       var node = root.deviceNodes[i]
       if (!node || node.isStream || node.isSink) continue
@@ -196,30 +198,39 @@ Item {
       if (name === "" || Model.isMonitorSourceName(name)) continue
       if (node.audio) {
         rows.push({ id: node.id, name: name, muted: node.audio.muted === true, monitor: false })
-        seen.push(name)
+        seenIds.push(Number(node.id))
         continue
       }
-      if (root.defaultSource && name === defName) {
+      if (defId > 0 && Number(node.id) === defId && defName === name) {
         rows.push({
           id: node.id, name: name,
           muted: root.defaultKnown ? root.defaultMuted : false, monitor: false
         })
-        seen.push(name)
+        seenIds.push(Number(node.id))
         continue
       }
       // The pactl listing is the membership source, so a node with no audio
       // object and no usable type is still a real input when the listing
-      // names it. Only audio ids are ever published, so no driver row.
-      var known = Object.prototype.hasOwnProperty.call(states, name)
-      if (!Model.isUntypedSourceNode(node) && !known) continue
+      // names it. A node whose type names another media class (Video, MIDI,
+      // a driver) is never admitted by a stale listing key even though object
+      // ids are shared across media classes. The state is per source id, so
+      // one name shared by two sources never shares one muted flag. A state
+      // recorded for another name (reused id) is stale and counts live. Only
+      // audio ids are ever published, so no driver row.
+      var key = String(node.id)
+      var listed = Object.prototype.hasOwnProperty.call(states, key)
+      var known = listed && String(stateNames[key] || "") === name
+      if (!Model.isUntypedSourceNode(node)
+          && !(listed && Model.isListedInputNode(node))) continue
       rows.push({
         id: node.id, name: name,
-        muted: known ? states[name] === true : false,
+        muted: known ? states[key] === true : false,
         monitor: false
       })
-      seen.push(name)
+      seenIds.push(Number(node.id))
     }
-    if (root.defaultSource && root.defaultSource.id > 0 && seen.indexOf(defName) === -1)
+    if (root.defaultSource && root.defaultSource.id > 0
+        && seenIds.indexOf(Number(root.defaultSource.id)) === -1)
       rows.push({
         id: root.defaultSource.id, name: defName,
         muted: root.defaultKnown ? root.defaultMuted : false, monitor: false
@@ -1031,18 +1042,19 @@ Item {
   // none; reading liveKey itself avoids the targetMuted evaluation order.
   onLiveKeyChanged: if (root.liveKey !== "") root.scheduleIdleCheck()
 
-  function liveTargetNames() {
+  function liveTargets() {
     var rows = Model.targetRows(root.inputRows, root.muteTarget, root.defaultRow)
-    var names = []
+    var out = []
     for (var i = 0; i < rows.length; i++)
-      if (rows[i] && rows[i].muted !== true) names.push(String(rows[i].name || ""))
-    return names
+      if (rows[i] && rows[i].muted !== true)
+        out.push({ id: rows[i].id, name: String(rows[i].name || "") })
+    return out
   }
 
   function scheduleIdleCheck(bypass) {
     var wait = bypass === true
       ? 150
-      : Model.nextRemuteWait(root.liveTargetNames(), root.remuteHolds, Date.now())
+      : Model.nextRemuteWait(root.liveTargets(), root.remuteHolds, Date.now())
     if (root.nodeRefreshQueued) {
       // A shorter wait (a press reset the counters, or a hotplug bypassed a
       // hold) must replace an armed longer one (L3).
@@ -1094,35 +1106,43 @@ Item {
     for (var i = 0; i < ids.length; i++) {
       var name = root.entryNames[ids[i]]
       if (!name) continue
-      var count = (counts[name] || 0) + 1
-      counts[name] = count
-      if (Model.remuteShouldWarn(count) && !warned[name]) {
-        warned[name] = true
+      var key = Model.remuteKey(ids[i], name)
+      if (key === "") continue
+      var count = (counts[key] || 0) + 1
+      counts[key] = count
+      if (Model.remuteShouldWarn(count) && !warned[key]) {
+        warned[key] = true
         console.warn("HoldMic: " + name + " keeps being unmuted while idle; backing off")
       }
       var backoff = Model.remuteBackoffMs(count)
-      if (backoff > 0) holds[name] = now + backoff
+      if (backoff > 0) holds[key] = now + backoff
     }
     root.remuteCounts = counts
     root.remuteWarned = warned
     root.remuteHolds = holds
   }
 
-  function remuteHeld(name) {
-    var until = root.remuteHolds[String(name || "")] || 0
+  function remuteHeld(id, name) {
+    var key = Model.remuteKey(id, name)
+    var until = key !== "" ? (root.remuteHolds[key] || 0) : 0
     return until > Date.now()
   }
 
-  // The last pactl listing as membership. On the real shell a non-default
-  // source node can carry no audio object and no usable type, so the listing
-  // is the only source that sees every real source. Monitors are dropped
-  // inside the model.
+  // The last pactl listing as membership, one entry per real source so two
+  // sources with one name stay two entries. The sourceStates map is keyed by
+  // source identity and supplies each source's own latest mute state. On the
+  // real shell a non-default source node can carry no audio object and no
+  // usable type, so the listing is the only source that sees every real
+  // source. Monitors are dropped inside the model.
   function sourceListing() {
-    var out = []
-    var states = root.sourceStates || ({})
-    for (var name in states)
-      out.push({ name: String(name), muted: states[name] === true })
-    return out
+    return Model.sourceListingEntries(root.listedSources || [],
+      root.sourceStates || ({}), root.sourceStateNames || ({}))
+  }
+
+  // Per-name source multiplicity from the raw listing and live node view,
+  // never from a name-keyed map.
+  function sourceNameCounts() {
+    return Model.sourceNameCounts(root.listedSources || [], root.deviceNodes)
   }
 
   // The one audio input list: listing sources, typed or untyped audio nodes,
@@ -1142,6 +1162,11 @@ Item {
   function defaultId() {
     var current = root.defaultSource
     return current && current.id > 0 ? Number(current.id) : 0
+  }
+
+  function defaultName() {
+    var current = root.defaultSource
+    return current ? String(current.name || "") : ""
   }
 
   function noteCurrentDefault() {
@@ -1265,7 +1290,7 @@ Item {
       root.muteTarget)
     root.book = plan.book
     if (plan.mutePairs.length > 0) {
-      root.cancelUnmuteRetry(plan.muteIds)
+      root.cancelUnmuteRetry(plan.mutePairs)
       root.enqueue({ kind: "ids", pairs: plan.mutePairs, muted: true,
         retry: false, force: true, park: plan.parkMute === true, pend: true })
     }
@@ -1275,26 +1300,26 @@ Item {
   }
 
   // A pending unmute retry for an input that is about to be muted would undo
-  // that mute a moment later. Drop only those ids: other failed opens keep
-  // their retry (L7). An open waiting for a fresh listing is trimmed with it:
-  // a retry re-derived from the view would reopen the input the mute just
-  // closed (L1).
-  function cancelUnmuteRetry(ids) {
-    var drop = Model.unionIds(ids, [])
-    root.openRetryPairs = Model.withoutPairIds(root.openRetryPairs, drop)
+  // that mute a moment later. Drop only the exact id+name pairs: an id now
+  // naming another source keeps its retry (L7). An open waiting for a fresh
+  // listing is trimmed with it: a retry re-derived from the view would reopen
+  // the input the mute just closed (L1).
+  function cancelUnmuteRetry(pairs) {
+    var drop = Model.asPairs(pairs)
+    root.openRetryPairs = Model.withoutPairs(root.openRetryPairs, drop)
     if (root.openRetryPairs.length === 0) {
       root.openRetryHotplug = false
       openRetryTimer.stop()
     }
     if (root.retryMuted !== false) return
-    var left = Model.withoutPairIds(root.retryPairs, drop)
+    var left = Model.withoutPairs(root.retryPairs, drop)
     root.retryPairs = left
     if (left.length === 0) setterRetryTimer.stop()
     var queue = []
     for (var q = 0; q < root.actionQueue.length; q++) {
       var action = root.actionQueue[q]
       if (action.kind === "ids" && action.retry === true && action.muted === false) {
-        action.pairs = Model.withoutPairIds(action.pairs, drop)
+        action.pairs = Model.withoutPairs(action.pairs, drop)
         if (action.pairs.length === 0) continue
       }
       queue.push(action)
@@ -1326,9 +1351,18 @@ Item {
   // One idle-enforcement action at a time; a burst of device changes folds
   // into the action already queued.
   property bool enforceQueued: false
-  // name -> muted for every non-monitor source, from the last pactl list.
-  // The widget uses it for sources Quickshell cannot type.
+  // source id -> muted for every non-monitor source, from the last pactl
+  // list. Keyed per source identity, never by name, so two same-name sources
+  // keep their own state. The widget uses it for sources Quickshell cannot
+  // type.
   property var sourceStates: Object.create(null)
+  // source id -> the source name that state was read or confirmed for. A
+  // reused object id names another microphone; a state whose recorded name
+  // does not match the live node is stale and must count the node live.
+  property var sourceStateNames: Object.create(null)
+  // Raw non-monitor pactl sources, one entry per source so duplicate names
+  // keep their multiplicity for the ambiguity check.
+  property var listedSources: []
   // id -> name from the last input listing, so an action can update the
   // untyped sources' published state without another listing.
   property var entryNames: ({})
@@ -1429,7 +1463,7 @@ Item {
           root.finishAction()
           return
         }
-        if (root.remuteHeld(String(source.name || ""))) {
+        if (root.remuteHeld(source.id, String(source.name || ""))) {
           // This input is in its own backoff; check again when it expires.
           root.scheduleIdleCheck()
           root.finishAction()
@@ -1457,7 +1491,7 @@ Item {
     if (action.kind === "ids") {
       root.setMute(action.pairs, action.muted, action.retry === true, action.sound,
         action.force === true, action.park === true, action.hotplug === true,
-        action.pend === true)
+        action.pend === true, action.origins)
       return
     }
     // An action this build does not know must not wedge the queue.
@@ -1550,7 +1584,7 @@ Item {
     if (ids.length === 0) {
       // A pending hold is retried at its expiry; a failed listing has its own
       // backoff. With neither, do not loop every 150 ms (L-A).
-      var wait = Model.nextRemuteWait(root.liveTargetNames(), root.remuteHolds, Date.now())
+      var wait = Model.nextRemuteWait(root.liveTargets(), root.remuteHolds, Date.now())
       if (!listFailed && wait > 150) root.scheduleIdleCheck()
       root.finishAction()
       return
@@ -1605,7 +1639,8 @@ Item {
   // pend marks a mute that owns a pending idle pair when it fails for a pair
   // the view cannot show: a close, a release, a forced former default or the
   // flush. Enforcement never passes it (L2).
-  function setMute(targets, muted, isRetry, sound, force, park, hotplug, pend) {
+  function setMute(targets, muted, isRetry, sound, force, park, hotplug, pend,
+      carriedOrigins) {
     var pairs = Model.asPairs(targets)
     // Drop one that is no longer allowed
     // instead of muting a held or release-pending microphone. An unmute has
@@ -1616,10 +1651,12 @@ Item {
       return
     }
     // A forced former-default mute must not land on the input that is the
-    // default again by the time it runs (a flap A to B to A, L6).
+    // default again by the time it runs (a flap A to B to A, L6). The guard
+    // matches the default's id and name: a different source on a reused id is
+    // not the default.
     if (force === true) {
-      pairs = Model.pairSubset(pairs,
-        Model.forceMuteIds(Model.pairIds(pairs), root.defaultId(), root.toggleOn))
+      pairs = Model.forceMutePairs(pairs, root.defaultId(),
+        root.defaultName(), root.toggleOn)
       if (pairs.length === 0) {
         root.finishAction()
         return
@@ -1637,8 +1674,14 @@ Item {
     // shared by two live sources is marked ambiguous there: the script skips
     // an unmute of it and mutes an ambiguous pair by its own wpctl id.
     var resolved = Model.resolveTargets(pairs, root.currentInputEntries(),
-      muted === true)
+      muted === true, root.sourceNameCounts())
     pairs = resolved.send
+    // A retry starts from the pairs the failed command was sent for, so its
+    // resolve matches the live entry directly and returns no origin. Keep the
+    // origin the failed attempt carried for a pair still being sent, so a
+    // confirmed retry clears the lost or pending pair it came from.
+    var origins = Model.mergeOrigins(resolved.origins,
+      isRetry === true ? carriedOrigins : [], pairs)
     if (muted === false && resolved.drop.length > 0) {
       // An open that did not resolve was still attempted. A view that is empty
       // right after startup or a settings change must not lose it, so keep the
@@ -1652,8 +1695,8 @@ Item {
     // A redirected force mute can land on the default that is current now, so
     // the flap guard runs again on the resolved pairs (L1).
     if (force === true) {
-      pairs = Model.pairSubset(pairs,
-        Model.forceMuteIds(Model.pairIds(pairs), root.defaultId(), root.toggleOn))
+      pairs = Model.forceMutePairs(pairs, root.defaultId(),
+        root.defaultName(), root.toggleOn)
     }
     if (pairs.length === 0) {
       // Nothing survived the resolve. A mute the idle state still owes must
@@ -1672,6 +1715,7 @@ Item {
     root.setterGeneration = root.intentGeneration
     root.setterSound = String(sound || "")
     root.setterPairs = pairs
+    root.setterOrigins = origins
     root.setterMuted = muted === true
     root.setterRetry = isRetry === true
     root.setterForce = force === true
@@ -1689,14 +1733,22 @@ Item {
     // target's bounded calls (M4). The id/name/mode triples are positional
     // args; unmutes address the source name through pactl in one call, and
     // mutes may fall back to wpctl by id when pactl cannot run.
-    setterProcess.command = Model.muteCommand(script, pairs,
-      Model.muteTimeoutSeconds(pairs, 0), 0)
+    if (muted === true) {
+      setterProcess.command = Model.muteCommand(script, pairs,
+        Model.muteTimeoutSeconds(pairs, 0), 0)
+      setterTimeout.interval = Model.muteTimeoutSeconds(pairs, 0) * 1000 + 1000
+    } else {
+      setterProcess.command = Model.muteCommand(script, pairs,
+        Model.unmuteTimeoutSeconds(pairs, 0), 0)
+      setterTimeout.interval = Model.unmuteTimeoutSeconds(pairs, 0) * 1000 + 1000
+    }
     setterProcess.running = true
-    setterTimeout.interval = Model.muteTimeoutSeconds(pairs, 0) * 1000 + 1000
     setterTimeout.restart()
   }
 
   property var setterPairs: []
+  // Origin pairs of a mute redirected to a reconnected id (resolveTargets).
+  property var setterOrigins: []
   property string setterSound: ""
   property bool setterMuted: true
   property bool setterRetry: false
@@ -1711,6 +1763,10 @@ Item {
   property string setterOutput: ""
   property string setterError: ""
   property var retryPairs: []
+  // Origin pairs carried from the failed attempt into its retry, so a
+  // redirected mute that fails once still clears the lost or pending pair it
+  // resolved from when the retry confirms.
+  property var retryOrigins: []
   property bool retryMuted: true
   property bool retryForce: false
   property bool retryPark: false
@@ -1718,26 +1774,18 @@ Item {
   property string retrySound: ""
 
   // Only untyped sources are published here; a typed node's live audio.muted
-  // is the truth and must not be shadowed by a copy. The pair name is the one
-  // the change was sent for, so a redirected mute publishes the source it
-  // actually reached.
+  // is the truth and must not be shadowed by a copy. The key is the source's
+  // own id, so two sources sharing one name never share a published flag.
   function untypedNames(pairs) {
-    var names = ({})
+    var keys = ({})
     var list = Model.asPairs(pairs)
     for (var i = 0; i < list.length; i++) {
       var id = list[i].id
-      var name = list[i].name
-      if (name === "") {
-        var known = root.entryNames[id]
-        if (!known && root.book.openedNames) known = root.book.openedNames[id]
-        name = String(known || "")
-      }
-      if (name === "") continue
-      var node = root.nodeFor(name)
+      var node = root.nodeForId(id)
       if (node && node.audio) continue
-      names[id] = name
+      keys[id] = String(id)
     }
-    return names
+    return keys
   }
 
   function finishSetterIfReady() {
@@ -1753,6 +1801,8 @@ Item {
     // and the next queued action overwrite these fields (L4).
     var exitCode = root.setterExitCode
     var pairs = root.setterPairs.slice()
+    var origins = Array.isArray(root.setterOrigins)
+      ? root.setterOrigins.slice() : []
     var ids = Model.pairIds(pairs)
     var muted = root.setterMuted
     var wasRetry = root.setterRetry
@@ -1780,15 +1830,25 @@ Item {
     var failed = muted
       ? Model.muteRetryIds(ids, result, settle)
       : Model.failedLiveIds(ids, result, settle)
-    var next = Model.applyMuteResults(root.sourceStates, root.untypedNames(pairs),
+    var published = root.untypedNames(pairs)
+    var next = Model.applyMuteResults(root.sourceStates, published,
       ids, muted, result)
     if (next !== root.sourceStates) root.sourceStates = next
+    var wroteState = false
+    var stateNames = Object.create(null)
+    for (var sn in root.sourceStateNames) stateNames[sn] = root.sourceStateNames[sn]
+    for (var sp = 0; sp < pairs.length; sp++) {
+      if (!Object.prototype.hasOwnProperty.call(published, pairs[sp].id)) continue
+      stateNames[String(pairs[sp].id)] = String(pairs[sp].name || "")
+      wroteState = true
+    }
+    if (wroteState) root.sourceStateNames = stateNames
     // Per id, never all or nothing: confirmed and vanished ids leave the
     // record, failed live ids stay so the next close tries again. Liveness is
     // node based, not the shrunken listing. Only the exact id and name that
     // the script confirmed may touch the record (rule 3).
     if (muted) root.book = Model.bookAfterMute(root.book, live, pairs, result,
-      wasParked, wasPend)
+      wasParked, wasPend, origins)
     else {
       // A sent pair that failed, timed out or was skipped for having no
       // addressable name stays uncertain, never ownership (L2/VM). A skipped
@@ -1874,6 +1934,7 @@ Item {
       // A retry carries the same id and name it was decided for, and re-runs
       // the identity check at its own dispatch time (rule 2).
       root.retryPairs = Model.pairSubset(pairs, failed)
+      root.retryOrigins = origins
       root.retryMuted = muted
       root.retryForce = wasForced
       root.retryPark = wasParked
@@ -1957,6 +2018,7 @@ Item {
       root.enqueue({
         kind: "ids",
         pairs: root.retryPairs,
+        origins: root.retryOrigins,
         muted: root.retryMuted,
         retry: true,
         force: root.retryForce,
@@ -2096,12 +2158,20 @@ Item {
     // treats a missing state as live, and older nulls stay unknown.
     if (root.pactlExitCode === 0 && parsed.length > 0) {
       var states = Object.create(null)
+      var stateNames = Object.create(null)
+      var listed = []
       for (var i = 0; i < parsed.length; i++) {
         var source = parsed[i]
         if (!source || source.monitor || !source.name) continue
-        states[source.name] = source.muted === true
+        if (Model.isMonitorSourceName(source.name)) continue
+        var sourceId = Model.sourceIdentity(source)
+        if (sourceId > 0) states[String(sourceId)] = source.muted === true
+        if (sourceId > 0) stateNames[String(sourceId)] = String(source.name)
+        listed.push(source)
       }
       root.sourceStates = states
+      root.sourceStateNames = stateNames
+      root.listedSources = listed
     }
     root.pactlParsed = []
     if (root.tearingDown) {
@@ -2506,7 +2576,7 @@ Item {
     if (root.settingsReady || root.managed) {
       var teardownPairs = Model.resolveTargets(
         Model.unionPairs(root.closePlan(), teardownOpens),
-        root.currentInputEntries(), true).send
+        root.currentInputEntries(), true, root.sourceNameCounts()).send
       var mute = Model.muteScript(teardownPairs, true)
       if (mute !== "")
         root.execTeardownMute(mute, teardownPairs)
