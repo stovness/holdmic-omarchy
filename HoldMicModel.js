@@ -1024,9 +1024,10 @@ function freshInputs(knownIds, knownNames, entries) {
 // pendingMutes are pairs whose mute failed while the view could not show them,
 // kept as { id, name } until a later device change while idle retries them by
 // name or a mute confirms them (L1).
-// uncertainPairs are unmutes that failed or timed out but may have landed:
-// kept as { id, name } while the node still carries that name, so a close
-// mutes them, but never counted as confirmed ownership.
+// uncertainPairs are unmutes that failed, timed out or were reported
+// ambiguous: kept as { id, name } while the node still carries that name, so
+// a close mutes them, but never counted as confirmed ownership and never
+// retried as an open.
 function emptyBook() {
   return {
     knownIds: [],
@@ -1208,91 +1209,31 @@ function toggleOpenIds(entries, target, defaultId) {
   return inputIds(entries)
 }
 
-// An open that resolveTargets could not place is retried from the fresh view,
-// not from the pairs frozen when it was decided (L1). A toggle-on or
-// push-to-talk retry re-derives what the mode and target open now, limited to
-// the ids that were dropped or the input that is the default now: a default
-// change or a narrower target is honoured, and an id that is not in the view
-// is not opened. Names come from the fresh entries. A dropped pair with an
-// empty recorded name has no identity beyond its id (L5), so it is not
-// retried: the bounded retry ends and the user presses again once the name
-// exists, rather than opening whatever source now holds the id.
-//
-// A hotplug retry is different: the hotplug derivation decides which inputs
-// are new, and the current default is not necessarily one of them. Adding it
-// would reopen a default the user muted outside HoldMic (M3). The candidates
-// are only the opens that were dropped, matched to the fresh view by id and
-// the name they were decided for, so an unnamed dropped pair stops too. A name
-// that now appears on two fresh entries is ambiguous and not reopened.
-function openRetryPairs(dropped, entries, names, target, defaultId, hotplug) {
-  var candidates = toggleOpenIds(entries, target, defaultId)
-  if (hotplug === true) {
-    var out = []
-    var list = asPairs(dropped)
-    for (var i = 0; i < list.length; i++) {
-      var pair = list[i]
-      if (pair.name === "") continue
-      var entry = liveEntry(entries, pair.id)
-      if (entry && String(entry.name || "") === pair.name) {
-        out.push({ id: pair.id, name: String(entry.name || "") })
-        continue
-      }
-      var nameId = 0
-      var nameCount = 0
-      for (var h = 0; h < entries.length; h++) {
-        var item = entries[h]
-        if (!item || String(item.name || "") !== pair.name) continue
-        var itemId = Number(item.id)
-        if (!(itemId > 0)) continue
-        nameCount += 1
-        nameId = itemId
-      }
-      if (nameCount === 1) out.push({ id: nameId, name: pair.name })
-    }
-    return uniquePairs(pairSubset(out, candidates))
+// A deferred open is retried only for the exact { id, name } pair the original
+// action resolved and dispatched, and only while that action is still current
+// (the caller checks the intent generation and that the key is still held or
+// toggle is still on). The fresh listing must still carry that same id under
+// that same name. A reconnect that changes the id ends the deferred open: the
+// mic stays muted until the next explicit action re-resolves identity from a
+// fresh listing. There is no name-only or unique same-name fallback to another
+// id, no id-only match and no current-default addition; an empty name has no
+// identity beyond its id (L5) and stops too.
+function openRetryPairs(dropped, entries) {
+  var out = []
+  var list = asPairs(dropped)
+  for (var i = 0; i < list.length; i++) {
+    var pair = list[i]
+    if (pair.name === "") continue
+    if (!entryLive(entries, pair.id, pair.name)) continue
+    out.push({ id: pair.id, name: pair.name })
   }
-  // A retry follows each dropped open's own identity: same id and same name
-  // still the fresh entry, or a unique same-name entry when the id went away.
-  // An id that now carries a different name is a reused id and is never
-  // reopened; an unnamed pair has no identity beyond its id (L5) and stops.
-  // The current default stays a candidate as the target it is while at least
-  // one named pair was dropped.
-  var droppedPairs = asPairs(dropped)
-  var allow = []
-  var namedDrop = false
-  for (var d = 0; d < droppedPairs.length; d++) {
-    var droppedPair = droppedPairs[d]
-    if (droppedPair.name === "") continue
-    namedDrop = true
-    var fresh = liveEntry(entries, droppedPair.id)
-    var freshName = fresh ? String(fresh.name || "") : ""
-    if (fresh && freshName === droppedPair.name) {
-      if (allow.indexOf(droppedPair.id) === -1) allow.push(droppedPair.id)
-      continue
-    }
-    var matchId = 0
-    var matchCount = 0
-    for (var m = 0; m < entries.length; m++) {
-      var matchItem = entries[m]
-      if (!matchItem || String(matchItem.name || "") !== droppedPair.name) continue
-      var matchNum = Number(matchItem.id)
-      if (!(matchNum > 0)) continue
-      matchCount += 1
-      matchId = matchNum
-    }
-    if (matchCount === 1 && allow.indexOf(matchId) === -1) allow.push(matchId)
-  }
-  var defKey = Number(defaultId)
-  if (namedDrop && defKey > 0 && liveEntry(entries, defKey)
-      && allow.indexOf(defKey) === -1)
-    allow.push(defKey)
-  return namedPairs(keepIds(candidates, allow), entries, names)
+  return uniquePairs(out)
 }
 
 // Record an unmute the script confirmed under this exact id and name. One that
 // never reached the source is not recorded at all. An id already recorded
 // under a different name keeps that earlier open as a lost target instead of
-// dropping it, and only an exact id+name pair clears an uncertain open.
+// dropping it, and only an exact id+name pair clears an uncertain close target.
 function bookOpenPairs(book, pairs) {
   var list = asPairs(pairs)
   if (list.length === 0) return book
@@ -1321,7 +1262,7 @@ function bookOpenPairs(book, pairs) {
 // Record an unmute decision. The name is kept with the id so a later close can
 // prove the id still belongs to that node. An id already recorded under
 // another name keeps the earlier open as a lost target, and only an exact
-// id+name pair clears an uncertain open.
+// id+name pair clears an uncertain close target.
 function bookOpen(book, entries, ids) {
   var opened = unionIds(book.openedIds, ids)
   var names = copyNameMap(book.openedNames)
@@ -1370,7 +1311,7 @@ function bookPrune(book, live) {
     ids.push(id)
     names[id] = name
   }
-  // An uncertain open is pruned by the same rule: only a node still carrying
+  // An uncertain close target is pruned by the same rule: only a node still carrying
   // the name the unmute was sent for may keep it. A name whose node has gone
   // becomes a lost close target, so a reconnect is adopted and muted at close.
   var uncertain = []
@@ -1450,6 +1391,18 @@ function bookMarkReady(book) {
   return bookWith(book, book.knownIds, book.knownNames,
     book.openedIds, book.openedNames, true, book.parkedNames,
     book.lostOpenedPairs, book.uncertainPairs, book.pendingMutes)
+}
+
+// An input whose unmute was reported ambiguous for the current action stays
+// muted and is terminal: it joins the session snapshot without being opened so
+// a device or default follow-up cannot treat it as a fresh input and open it.
+// A new explicit press takes a new snapshot (bookTogglePress for Toggle), so
+// the terminal state never outlives the action that earned it.
+function bookMarkKnown(book, entries) {
+  var ident = identityMerge(book.knownIds, book.knownNames, entries)
+  return bookWith(book, ident.ids, ident.names, book.openedIds, book.openedNames,
+    book.ready, book.parkedNames, book.lostOpenedPairs, book.uncertainPairs,
+    book.pendingMutes)
 }
 
 // A device change while toggle is on: the snapshot grows by every input that
@@ -1659,9 +1612,9 @@ function bookAfterMute(book, live, targets, result, park, pend, origins) {
     nextIds.push(id)
     names[id] = name
   }
-  // An uncertain open this mute confirmed is no longer open. One whose node
-  // has gone becomes a lost close target like an opened entry; one still live
-  // stays until a later mute confirms it.
+  // An uncertain close target this mute confirmed is no longer owed. One
+  // whose node has gone becomes a lost close target like an opened entry; one
+  // still live stays until a later mute confirms it.
   var uncertain = []
   var pending = asPairs(book.uncertainPairs)
   for (var u = 0; u < pending.length; u++) {
@@ -1726,19 +1679,20 @@ function bookAfterMute(book, live, targets, result, park, pend, origins) {
 }
 
 // A confirmed pair is recorded as opened under the exact id and name it was
-// sent for. A pair that failed or timed out may still have landed, so it is
-// kept as an uncertain open while the same node carries that name: a close
-// mutes it, but it is never counted as ownership. A confirmed pair drops any
-// uncertain entry for the same id.
+// sent for. A pair that failed, timed out or was reported ambiguous may still
+// be live, so it is kept as an uncertain close target while the same node
+// carries that name: a close mutes it, but it is never counted as ownership.
+// A confirmed pair drops any uncertain entry for the same id.
 function bookAfterUnmute(book, live, confirmed, uncertain) {
   var next = bookOpenPairs(bookPrune(book, live), confirmed)
   return bookAddUncertain(next, live, uncertain)
 }
 
-// Keep failed open pairs as uncertain while the node still carries the name
-// the unmute was sent for. A pair whose node has gone becomes a lost close
-// target, so a reconnect is adopted and muted at the next close. An unnamed
-// pair is no identity (L5) and is not tracked.
+// Keep unconfirmed open pairs (failed, skipped or ambiguous) as uncertain
+// close targets while the node still carries the name the unmute was sent for.
+// A pair whose node has gone becomes a lost close target, so a reconnect is
+// adopted and muted at the next close. An unnamed pair is no identity (L5) and
+// is not tracked.
 function bookAddUncertain(book, live, pairs) {
   var list = asPairs(pairs)
   if (list.length === 0) return book
@@ -1779,8 +1733,8 @@ function settleEntries(entries, book, live) {
     seen.push(openedId)
     out.push({ id: openedId, name: openedName })
   }
-  // An uncertain open is still a live input for the purposes of a failure
-  // report, even when the listing has collapsed.
+  // An uncertain close target is still a live input for the purposes of a
+  // failure report, even when the listing has collapsed.
   var pending = asPairs(book.uncertainPairs)
   for (var u = 0; u < pending.length; u++) {
     if (seen.indexOf(pending[u].id) !== -1) continue
@@ -1804,12 +1758,16 @@ function failedLiveIds(ids, result, entries) {
 // The ids a close must try again. A failed mute and a skip both leave the
 // input as it was, so the close is not done; the retry re-runs resolveTargets,
 // which follows the name to the source's new id or drops it (M1). A vanished
-// id is filtered out like any other non-live failure.
+// id is filtered out like any other non-live failure. An ambiguous line is an
+// unmute-only terminal result, but the mute direction is fail-safe: if one
+// ever appears in a mute result it is retried like a failure.
 function muteRetryIds(ids, result, entries) {
   var failed = result && Array.isArray(result.failed) ? result.failed : []
   var skipped = result && Array.isArray(result.skipped) ? result.skipped : []
+  var ambiguous = result && Array.isArray(result.ambiguous)
+    ? result.ambiguous : []
   var fallback = result && Array.isArray(result.fallback) ? result.fallback : []
-  var live = failedLiveIds(ids, { ok: [], failed: failed.concat(skipped),
+  var live = failedLiveIds(ids, { ok: [], failed: failed.concat(skipped, ambiguous),
     skipped: [] }, entries)
   var wanted = unionIds(ids, [])
   var out = unionIds(live, [])
@@ -1826,16 +1784,6 @@ function withoutIds(ids, remove) {
   var out = []
   for (var i = 0; i < list.length; i++)
     if (drop.indexOf(list[i]) === -1) out.push(list[i])
-  return out
-}
-
-// Ids present in both lists, in the first list's order.
-function keepIds(ids, keep) {
-  var list = unionIds(ids, [])
-  var wanted = unionIds(keep, [])
-  var out = []
-  for (var i = 0; i < list.length; i++)
-    if (wanted.indexOf(list[i]) !== -1) out.push(list[i])
   return out
 }
 
@@ -2355,7 +2303,11 @@ function isAddressableSourceName(name) {
 //   in the unmute path. A source with no usable name (empty, a name pactl
 //   would read as an index, a reserved @TOKEN@, or any name not starting with
 //   a letter, underscore or dot) has no identity: it prints "skip <id>" and
-//   runs no command at all. A failed pactl call prints
+//   runs no command at all. An ambiguous name (two live sources share it at
+//   dispatch) prints "ambiguous <id>" and is terminal for that user action:
+//   the mic stays muted and no retry, ownership or later reopen touches it;
+//   only a close still mutes it.
+//   A missing source prints "skip <id>". A failed pactl call prints
 //   "fail <id>"; unmute never falls back to wpctl. If PipeWire reassigns the
 //   id, the name still addresses the source it was decided for, and a
 //   replacement holding the old id is never touched.
@@ -2370,11 +2322,11 @@ function isAddressableSourceName(name) {
 //   fallback that cannot be verified (reused or vanished id, unnamed pair)
 //   prints "fallback <id>": the safety mute happened, but the named source
 //   was not proven muted. An ambiguous pair reaches the shell with its real
-//   name and an id mode from muteArgv, so an unmute skips it and a mute takes
-//   the id fallback and post-mute verification on its own id.
+//   name and an id mode from muteArgv, so an unmute reports it ambiguous and a
+//   mute takes the id fallback and post-mute verification on its own id.
 //
-// Each target prints one result line keyed by id: "ok <id>", "skip <id>",
-// "fail <id>", "fallback <id>" or "verified <id>". A shell that exits 0 is
+// Each target prints one result line keyed by id: "ok <id>", "ambiguous <id>",
+// "skip <id>", "fail <id>", "fallback <id>" or "verified <id>". A shell that exits 0 is
 // not proof that every source changed; only "ok <id>" (name-confirmed) and
 // "verified <id>" (id/name/mute-confirmed after wpctl) are confirmed. timeout
 // kills a command stuck on a stalled PipeWire so it cannot land later;
@@ -2444,13 +2396,17 @@ function muteScript(pairs, muted) {
       + "      ;;\n"
       + "  esac\n"
       + "  if [ \"$mode\" != name ]; then\n"
-      + "    echo \"skip $id\"\n"
+      + "    echo \"ambiguous $id\"\n"
       + "    continue\n"
       + "  fi\n"
       + "  ids=$(hm_ids \"$name\")\n"
       + "  count=$(hm_count \"$ids\")\n"
       + "  if [ \"$count\" != 1 ]; then\n"
-      + "    echo \"skip $id\"\n"
+      + "    if [ \"$count\" -gt 1 ] 2>/dev/null; then\n"
+      + "      echo \"ambiguous $id\"\n"
+      + "    else\n"
+      + "      echo \"skip $id\"\n"
+      + "    fi\n"
       + "    continue\n"
       + "  fi\n"
       + "  if timeout -s KILL 2 pactl set-source-mute \"$name\" 0; then\n"
@@ -2717,18 +2673,25 @@ function bindPresentJson(text, chord, description, ipc) {
 
 // Which requested ids the shell confirmed. An id with no "ok <id>" line
 // failed, whatever the shell's overall exit code was.
-// A skip line means an unmute had no usable source name (invalid or shared by
-// two live sources), so no command ran at all. An unmute is not retried to
-// that id (the caller keeps it as an uncertain open); a mute never skips.
+// A skip line means an unmute had no usable source name (invalid or empty) or
+// the source was not listed at all, so no command ran. An ambiguous line means
+// the source name was shared by two live sources at dispatch, so no command
+// ran: ambiguous is terminal for that user action and is never retried, never
+// counted as ownership and never reopened by a deferred path. Both are kept
+// out of the failure list; an unmute is not retried to that id. The caller
+// keeps a skip and an ambiguous pair as uncertain close targets, so a close
+// still mutes them while no deferred path opens them; a mute never skips or
+// reports ambiguous.
 // A fallback line means a wpctl safety mute succeeded by id, but the named
 // source was not confirmed muted. A verified line means the wpctl fallback
 // was followed by an inspect/get-volume check that proved the id still carries
-// the expected name and is muted. ok, verified, skip, fallback and true fail
-// are distinct keys.
+// the expected name and is muted. ok, verified, ambiguous, skip, fallback and
+// true fail are distinct keys.
 function parseMuteResults(text, ids) {
   var wanted = Array.isArray(ids) ? ids : []
   var ok = []
   var skipped = []
+  var ambiguous = []
   var fallback = []
   var verified = []
   var lines = String(text || "").split(/\r?\n/)
@@ -2747,6 +2710,13 @@ function parseMuteResults(text, ids) {
         skipped.push(skipId)
       continue
     }
+    var amb = /^ambiguous\s+([0-9]+)\s*$/.exec(line)
+    if (amb) {
+      var ambId = parseInt(amb[1], 10)
+      if (wanted.indexOf(ambId) !== -1 && ambiguous.indexOf(ambId) === -1)
+        ambiguous.push(ambId)
+      continue
+    }
     var fb = /^fallback\s+([0-9]+)\s*$/.exec(line)
     if (fb) {
       var fallbackId = parseInt(fb[1], 10)
@@ -2763,11 +2733,12 @@ function parseMuteResults(text, ids) {
   var failed = []
   for (var j = 0; j < wanted.length; j++)
     if (ok.indexOf(wanted[j]) === -1 && skipped.indexOf(wanted[j]) === -1
+      && ambiguous.indexOf(wanted[j]) === -1
       && fallback.indexOf(wanted[j]) === -1
       && verified.indexOf(wanted[j]) === -1)
       failed.push(wanted[j])
-  return { ok: ok, failed: failed, skipped: skipped, fallback: fallback,
-    verified: verified }
+  return { ok: ok, failed: failed, skipped: skipped, ambiguous: ambiguous,
+    fallback: fallback, verified: verified }
 }
 
 // Published state after a command: a confirmed ok or verified id takes the
@@ -2921,6 +2892,7 @@ if (typeof module !== "undefined") {
     bookAfterIdleDevice: bookAfterIdleDevice,
     bookAddPending: bookAddPending,
     bookMarkReady: bookMarkReady,
+    bookMarkKnown: bookMarkKnown,
     bookAfterDevice: bookAfterDevice,
     bookAfterDefault: bookAfterDefault,
     bookClose: bookClose,
@@ -2941,7 +2913,6 @@ if (typeof module !== "undefined") {
     mergeOrigins: mergeOrigins,
     staleIdPairs: staleIdPairs,
     withoutIds: withoutIds,
-    keepIds: keepIds,
     forceMuteIds: forceMuteIds,
     forceMutePairs: forceMutePairs,
     samePair: samePair,

@@ -127,7 +127,6 @@ Item {
   property var openRetryPairs: []
   property int openRetryGeneration: 0
   property int openRetryAttempts: 0
-  property bool openRetryHotplug: false
   property bool tearingDown: false
   property real releaseDeadline: 0
   property int releaseGeneration: 0
@@ -1260,10 +1259,10 @@ Item {
       root.liveNodeEntries(), root.mode, root.toggleOn, root.muteTarget)
     root.book = plan.book
     if (plan.openPairs.length === 0) return
-    // A hotplug open is marked, so a dropped one is retried by re-running this
-    // same derivation from the fresh view (L1).
+    // A dropped hotplug open is retried as the exact { id, name } pair it
+    // resolved from this fresh listing, never re-derived on a later view.
     root.enqueue({ kind: "ids", pairs: plan.openPairs, muted: false,
-      retry: false, hotplug: true })
+      retry: false })
   }
 
   // The default source changed. With the default as target the former default
@@ -1296,19 +1295,18 @@ Item {
     }
     if (plan.openPairs.length > 0)
       root.enqueue({ kind: "ids", pairs: plan.openPairs, muted: false,
-        retry: false, hotplug: true })
+        retry: false })
   }
 
   // A pending unmute retry for an input that is about to be muted would undo
   // that mute a moment later. Drop only the exact id+name pairs: an id now
   // naming another source keeps its retry (L7). An open waiting for a fresh
-  // listing is trimmed with it: a retry re-derived from the view would reopen
-  // the input the mute just closed (L1).
+  // listing is trimmed with it: replaying it would reopen the input the mute
+  // just closed (L1).
   function cancelUnmuteRetry(pairs) {
     var drop = Model.asPairs(pairs)
     root.openRetryPairs = Model.withoutPairs(root.openRetryPairs, drop)
     if (root.openRetryPairs.length === 0) {
-      root.openRetryHotplug = false
       openRetryTimer.stop()
     }
     if (root.retryMuted !== false) return
@@ -1490,8 +1488,8 @@ Item {
     }
     if (action.kind === "ids") {
       root.setMute(action.pairs, action.muted, action.retry === true, action.sound,
-        action.force === true, action.park === true, action.hotplug === true,
-        action.pend === true, action.origins)
+        action.force === true, action.park === true, action.pend === true,
+        action.origins)
       return
     }
     // An action this build does not know must not wedge the queue.
@@ -1537,7 +1535,7 @@ Item {
       root.finishAction()
       return
     }
-    root.setMute(pairs, true, false, action.sound, false, false, false, true)
+    root.setMute(pairs, true, false, action.sound, false, false, true)
   }
 
   // The last check before a mute is issued. A released key with a delay
@@ -1611,27 +1609,25 @@ Item {
 
   // An unmute that did not resolve was not proven gone: the node view can be
   // empty right after startup or a failed listing. A skipped unmute had no
-  // usable name yet (unnamed or still ambiguous in a lagging view); neither may
-  // unmute by id. Keep the pairs and try again by name after a fresh listing,
-  // bounded, instead of losing the user's open. The retry re-derives the open
-  // from the fresh view instead of replaying these pairs (L1); they stay here
-  // so a close while the timer waits covers what was attempted.
-  function deferOpenRetry(pairs, hotplug) {
+  // usable source (invalid or empty name, or no listed row at dispatch); an
+  // ambiguous unmute is terminal and never reaches here. Keep the pairs and
+  // try again only for the exact { id, name } pair that was dispatched, after
+  // a fresh listing and only while the same action is current (generation,
+  // key held or toggle on), bounded. The pairs stay here so a close while the
+  // timer waits covers what was attempted.
+  function deferOpenRetry(pairs) {
     if (root.tearingDown || pairs.length === 0) return
     if (root.openRetryGeneration !== root.intentGeneration) {
       // Pairs from an earlier intent must not ride along with this one.
       root.openRetryPairs = []
-      root.openRetryHotplug = false
       root.openRetryGeneration = root.intentGeneration
     }
     if (root.openRetryAttempts >= 4) {
       root.openRetryPairs = []
-      root.openRetryHotplug = false
       root.openRetryAttempts = 0
       return
     }
     root.openRetryPairs = Model.unionPairs(root.openRetryPairs, pairs)
-    if (hotplug === true) root.openRetryHotplug = true
     root.openRetryAttempts += 1
     openRetryTimer.restart()
   }
@@ -1639,7 +1635,7 @@ Item {
   // pend marks a mute that owns a pending idle pair when it fails for a pair
   // the view cannot show: a close, a release, a forced former default or the
   // flush. Enforcement never passes it (L2).
-  function setMute(targets, muted, isRetry, sound, force, park, hotplug, pend,
+  function setMute(targets, muted, isRetry, sound, force, park, pend,
       carriedOrigins) {
     var pairs = Model.asPairs(targets)
     // Drop one that is no longer allowed
@@ -1671,8 +1667,8 @@ Item {
     // The last point before dispatch: prove each pair still belongs to the
     // source the change was decided for. A reused id must never open a
     // stranger, and a mute must still reach the mic it meant (rule 2). A name
-    // shared by two live sources is marked ambiguous there: the script skips
-    // an unmute of it and mutes an ambiguous pair by its own wpctl id.
+    // shared by two live sources is marked ambiguous there: the script reports
+    // an ambiguous unmute of it and mutes an ambiguous pair by its own wpctl id.
     var resolved = Model.resolveTargets(pairs, root.currentInputEntries(),
       muted === true, root.sourceNameCounts())
     pairs = resolved.send
@@ -1690,7 +1686,7 @@ Item {
       // confirmed record against a view that may be the thing that is empty.
       root.book = Model.bookAddUncertain(root.book, root.liveNodeEntries(),
         resolved.drop)
-      root.deferOpenRetry(resolved.drop, hotplug === true)
+      root.deferOpenRetry(resolved.drop)
     }
     // A redirected force mute can land on the default that is current now, so
     // the flap guard runs again on the resolved pairs (L1).
@@ -1721,7 +1717,6 @@ Item {
     root.setterForce = force === true
     root.setterPark = park === true
     root.setterPend = pend === true
-    root.setterHotplug = hotplug === true
     root.setterHandled = false
     root.setterStreamDone = false
     root.setterExited = false
@@ -1755,7 +1750,6 @@ Item {
   property bool setterForce: false
   property bool setterPark: false
   property bool setterPend: false
-  property bool setterHotplug: false
   property bool setterHandled: true
   property bool setterStreamDone: false
   property bool setterExited: false
@@ -1809,7 +1803,6 @@ Item {
     var wasForced = root.setterForce
     var wasParked = root.setterPark
     var wasPend = root.setterPend
-    var wasHotplug = root.setterHotplug
     var generation = root.setterGeneration
     var sound = root.setterSound
     var result = Model.parseMuteResults(root.setterOutput, ids)
@@ -1820,8 +1813,12 @@ Item {
     // is dropped from the record instead of being reported or retried (M3).
     // A close treats a skipped id as a failure to retry: the source still
     // needs muting, and the retry re-resolves the name to the source's id now
-    // (M1). A skipped open is not retried by id; it stays an uncertain open
-    // and is re-derived by name after a fresh listing (R23). A wpctl fallback
+    // (M1). A skipped open is not retried by id; it stays an uncertain close
+    // target and is retried only as the exact { id, name } pair it was sent
+    // for after a fresh listing (R23). An ambiguous open is terminal for
+    // opening: it stays out of the failure list and the open retry, joins the
+    // uncertain close record only, and only a new explicit action may open
+    // the mic. A wpctl fallback
     // mute is confirmed only when the script
     // verifies after the mute that the id still carries the expected name and
     // is muted: a verified result clears the record, publishes muted and lets
@@ -1850,21 +1847,32 @@ Item {
     if (muted) root.book = Model.bookAfterMute(root.book, live, pairs, result,
       wasParked, wasPend, origins)
     else {
-      // A sent pair that failed, timed out or was skipped for having no
-      // addressable name stays uncertain, never ownership (L2/VM). A skipped
-      // id is not retried to the same id (L4); the record covers it and the
-      // next resolve re-checks it.
+      // A sent pair that failed, timed out or was skipped stays uncertain,
+      // never ownership (L2/VM); a skip is a close target only. An ambiguous
+      // unmute is terminal for opening (never ownership, never retried and
+      // never deferred) but stays a close target so Toggle off, a settings
+      // change or teardown still mutes it. A skipped id is not retried
+      // to the same id (L4); the record covers it and the next resolve
+      // re-checks it.
       root.book = Model.bookAfterUnmute(root.book, live,
         Model.pairSubset(pairs, result.ok),
-        Model.pairSubset(pairs, Model.unionIds(result.failed, result.skipped)))
+        Model.pairSubset(pairs, Model.unionIds(result.failed,
+          Model.unionIds(result.skipped, result.ambiguous))))
+      // An ambiguous unmute is terminal for this action: record its inputs in
+      // the session snapshot (never as opened) so a device or default
+      // follow-up cannot treat them as fresh inputs and open them. A new
+      // explicit action takes its own snapshot.
+      if (result.ambiguous.length > 0 && root.intentCurrent(generation))
+        root.book = Model.bookMarkKnown(root.book,
+          Model.pairSubset(pairs, result.ambiguous))
     }
-    // A skipped unmute had no usable name yet: the listing or node view had
-    // not caught up with the new mic, or a stale duplicate still made the name
-    // ambiguous. Never unmute by id or of an unnamed source; refresh the
-    // listing and retry the open by name in the same bounded window as a
-    // dropped open.
-    if (!muted && result.skipped.length > 0) {
-      root.deferOpenRetry(Model.pairSubset(pairs, result.skipped), wasHotplug)
+    // A skipped unmute had no listed source yet: the listing or node view had
+    // not caught up with the new mic. Never unmute by id or of an unnamed
+    // source; refresh the listing and retry only the exact { id, name } pair
+    // in the same bounded window as a dropped open, while this action is
+    // still current. An ambiguous unmute is terminal and never reaches here.
+    if (!muted && result.skipped.length > 0 && root.intentCurrent(generation)) {
+      root.deferOpenRetry(Model.pairSubset(pairs, result.skipped))
     }
     // A failed id the node view no longer carries has no node to retry and no
     // id a retry could use: the setup script recreates hm_mic_* under new ids.
@@ -1907,10 +1915,10 @@ Item {
       }
       root.lastError = ""
       // Play before finishAction: it clears the release flag the sound
-      // decision reads, and starts the next action. A skipped id proved
-      // nothing about its source, so that is not a confirmed transition and
-      // no sound belongs to it (M1).
-      if (result.skipped.length === 0)
+      // decision reads, and starts the next action. A skipped or ambiguous id
+      // proved nothing about its source, so that is not a confirmed transition
+      // and no sound belongs to it (M1).
+      if (result.skipped.length === 0 && result.ambiguous.length === 0)
         root.noteConfirmedSound(muted, sound, generation)
       root.finishAction()
       return
@@ -2030,13 +2038,13 @@ Item {
   }
 
   // An unmute that resolveTargets could not place, or that the script skipped
-  // for having no usable name yet, is retried after a fresh listing. The
+  // for having no listed source, is retried after a fresh listing. The
   // listing is asynchronous, so the timer enqueues an ordinary ids action and
-  // every guard (intent, unmuteAllowed, resolveTargets) runs again when it
-  // dispatches. The open is re-derived from the fresh view, not replayed: a
-  // pair frozen as { id, "" } could never acquire the name the listing now
-  // has, and a pair that was the default could open an input the user no
-  // longer targets (L1).
+  // every guard (intent generation, unmuteAllowed, resolveTargets) runs again
+  // when it dispatches. The retry only carries the exact { id, name } pairs
+  // that were dispatched: openRetryPairs drops any pair whose id or name
+  // changed, so a reconnect under a new id ends the deferred open and the mic
+  // stays muted until the next explicit action.
   Timer {
     id: openRetryTimer
     interval: 400
@@ -2045,28 +2053,16 @@ Item {
       if (root.tearingDown) return
       var dropped = root.openRetryPairs
       var generation = root.openRetryGeneration
-      var hotplug = root.openRetryHotplug
       root.openRetryPairs = []
-      root.openRetryHotplug = false
       if (dropped.length === 0) return
       if (!root.intentCurrent(generation)) return
       if (!Model.unmuteAllowed(root.mode, root.toggleOn, root.held)) return
       root.listSources(function() {
         if (!root.intentCurrent(generation)) return
         if (!Model.unmuteAllowed(root.mode, root.toggleOn, root.held)) return
-        // A dropped hotplug open reruns the hotplug derivation, then both
-        // kinds carry the re-derived pairs below (L1). The flag also keeps
-        // the retry from adding the current default: a hotplug open only
-        // covers the inputs the derivation decided on, so an input muted
-        // outside HoldMic keeps its mute (M3). The re-enqueued action carries
-        // the flag too, so a second drop is retried as a hotplug open again
-        // instead of falling back to the toggle-on branch (M1).
-        if (hotplug) root.hotplugOpen()
-        var pairs = Model.openRetryPairs(dropped, root.currentInputEntries(),
-          root.book.openedNames, root.muteTarget, root.defaultId(), hotplug)
+        var pairs = Model.openRetryPairs(dropped, root.currentInputEntries())
         if (pairs.length === 0) return
-        root.enqueue({ kind: "ids", pairs: pairs, muted: false, retry: false,
-          hotplug: hotplug })
+        root.enqueue({ kind: "ids", pairs: pairs, muted: false, retry: false })
       })
     }
   }
